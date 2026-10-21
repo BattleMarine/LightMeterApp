@@ -19,7 +19,26 @@
 | 현재 개발 소스 시작 정책 | 저장 우선순위(최초 A)와 필름 ISO(첫 설치 100) 사용. A는 `f/4.0` 유지·셔터 선택, S는 준비 카드 셔터 `1/60s` 유지·조리개 선택. 준비값을 물리 셔터로 강제하지 않음 |
 | `v1.0.1` 시작값 | `f/2.0`, `1/60s`, `ISO 100`, `1/3stop` |
 
-현재 `main`에는 물리 노출 보정 경로 정리, 프리뷰 셔터 지연 제한, 빌드 도구 업데이트가 커밋되어 있습니다. `release-1.0.2`에는 별도로 프리뷰 보정 예약 수정과 release 서명 설정이 있으며, 이 두 변경은 현재 `main`에 포함되어 있지 않습니다. 다음 배포 전에는 시작값과 버전 번호를 확인해야 합니다.
+현재 `main`에는 물리 노출 보정 경로 정리, 프리뷰 셔터 지연 제한, 빌드 도구 업데이트가 커밋되어 있습니다. 2026-10-19 개발 변경에서 릴리즈 서명 구성을 선별 통합하고 debug/release 공통 개발 정보 설정을 추가했습니다. 이 변경은 아직 APK로 배포하지 않았습니다. 다음 배포 버전 번호는 미정이며 현재 앱 버전은 변경하지 않았습니다.
+
+### 릴리즈 브랜치·태그·APK 비교
+
+2026-10-19 GitHub API와 로컬 Git 이력을 대조한 결과입니다. 현재 원격 브랜치는 `main`과 `release-1.0.2`이며, 로컬 `release-1.0.0`과 `origin/release-1.0.0`은 오래된 참조입니다. 로컬 `release-1.0.2` 브랜치는 없고 원격 추적 참조는 실제 원격과 일치합니다. 참조 삭제·전환·병합은 수행하지 않았습니다.
+
+| 대상 | 확인 결과 |
+| --- | --- |
+| 최신 릴리즈 후보 브랜치 | `release-1.0.2` / `3dc40b8`, 소스 버전 `1.0.2` / `1002` |
+| 최신 GitHub Release | `v1.0.2`, `Light.Meter.1.0.2.apk` 첨부 |
+| 실제 `v1.0.2` 태그 | `a6cdda2`, 소스 버전 `1.0.1` / `1001` (`v1.0.1`과 같은 커밋) |
+| 첨부 APK 내부 버전 | `aapt dump badging`으로 `1.0.2` / `1002` 확인. SHA-256은 GitHub 자산 digest와 일치 |
+| 현재 main 앱 버전 | `1.0.0` / `1000` 유지. 기존 APK 업데이트용 새 버전은 사용자 결정 후 지정 |
+
+태그 소스와 배포 APK의 버전이 다르므로 APK가 태그 소스와 일치한다고 설명할 수 없습니다. APK 버전·공개 서명 인증서는 확인했지만 릴리즈 브랜치와 바이너리의 재현 일치까지 검증하지 않았습니다. 태그는 이동하지 않았습니다.
+
+- `e7799f7`의 물리 보정과 `f01c0ba`의 프리뷰 셔터 제한은 main의 `d52b230`, `973ed7e`에 대응하는 패치가 있어 중복 적용하지 않았습니다. 전체화면 관련 `0596bea`, `3249ec5`와 초기 배포 준비 `76ca790`, `fc2cfcb`도 main에 동등 패치가 있습니다.
+- `51a3a0f`의 예약 밀림 방지·알파 애니메이션 제거는 main의 요청 gate·최신값 16ms 병합·직접 알파 갱신으로 대체되어 있습니다. 이 옛 예약 코드를 덮어쓰지 않았습니다.
+- `ddc9363`의 release 서명 구성을 로컬 속성/환경변수 방식으로 선별 반영하고, `3dc40b8`의 서명 안내는 아래 현재 구성에 맞게 갱신했습니다. 서명 정보가 없을 때는 검증용 unsigned 빌드를 허용합니다.
+- 릴리즈의 고정 시작값·진단 View 제거(`8ca61de`)는 현재 A/S 초기 AE·AUTO·ISO 저장 정책과 맞지 않아 채택하지 않았습니다. 일반 화면은 아래 기본 OFF 설정으로 두 빌드에서 통일합니다. 버전 변경(`a6cdda2`, `a539bf7`)과 과거 릴리즈 설명(`3cfb124`, `5320283`, `8d693dc`)도 현재 문서·버전을 덮어쓰지 않았습니다.
 
 ## 현재 기능
 
@@ -45,7 +64,7 @@
 - 준비 중 조리개·셔터·ISO 또는 스톱 프리셋을 직접 조작하면 초기 자동 설정을 취소하고 사용자의 선택을 우선합니다. 늦은 AE 결과와 이전 요청 완료 콜백은 카드 값을 덮어쓰지 않습니다. Color/B/W 전환은 초기 측정을 취소하지 않습니다.
 - 앱 중단 시 대기·예약을 취소하고 카메라를 해제합니다. 완료 전 중단했다면 복귀 후 초기 측정을 다시 시작하고, 완료했거나 직접 조작했다면 현재 카드를 유지합니다. 권한 거부 시 안내를 표시하고, 설정에서 권한을 허용한 후 앱으로 복귀하면 카메라 연결을 다시 시도합니다.
 - AE 중과 실패 자동 프리뷰에서는 기존 가상 보정을 제거합니다. 일반 수동→수동 전환에서는 마지막 화면 보정을 유지하고 예약·애니메이션만 무효화한 뒤 새 요청과 대응하는 실제 결과로 갱신합니다. 화면 깜박임을 줄이기 위한 처리이며 프리뷰 프레임과의 완전한 동기화를 보장하지 않습니다.
-- release에도 준비·실패·프리셋 범위 초과 등 필요한 짧은 상태 안내는 표시합니다. 개발용 EV·센서 수치 표시는 여전히 debug 전용입니다.
+- debug/release 모두 준비·실패·프리셋 범위 초과 등 필요한 짧은 상태 안내를 표시합니다. 개발용 EV·센서 수치는 설정에서 별도로 켭니다.
 
 요청 적용 확인은 [Camera2CameraControl의 완료 Future](https://developer.android.com/reference/androidx/camera/camera2/interop/Camera2CameraControl#setCaptureRequestOptions(androidx.camera.camera2.interop.CaptureRequestOptions))와 CameraX 1.4.2 라이브러리 소스를 대조했습니다. [CaptureCallback의 요청과 실제 결과](https://developer.android.com/reference/android/hardware/camera2/CameraCaptureSession.CaptureCallback#onCaptureCompleted(android.hardware.camera2.CameraCaptureSession,android.hardware.camera2.CaptureRequest,android.hardware.camera2.TotalCaptureResult)), [AE 상태 메타데이터](https://developer.android.com/reference/android/hardware/camera2/CaptureResult#CONTROL_AE_STATE)를 구분해 검사하며, null 상태와 누락 메타데이터를 성공으로 간주하지 않습니다.
 
@@ -94,7 +113,14 @@
 - 실행 및 복귀 시 상태바와 내비게이션바를 숨깁니다. 시스템 제스처로 일시 표시할 수 있습니다.
 - Android 9 이상에서 디스플레이 컷아웃을 사용하지 않도록 요청합니다. OS·기기별 실제 배치는 실기기로 확인해야 합니다.
 - 조작부 높이는 화면 높이에 따라 `300 / 316 / 332 / 344 / 356dp` 중 하나를 선택합니다. 비율 기반 높이가 아니며, 라이브뷰가 나머지 공간을 차지합니다.
-- debug 빌드는 프리뷰 위 상태·노출 텍스트와 지표를 표시합니다. release 빌드는 이 개발용 표시를 숨기며, 초기 설정 진행·실패·범위 초과 등 사용자 안내만 유지합니다. 이는 브랜치명이 아닌 `BuildConfig.DEBUG`에 따른 동작입니다.
+- debug/release 모두 같은 배포용 일반 화면을 사용합니다. 개발 정보는 기본 OFF이며 `BuildConfig.DEBUG`에 따라 UI를 달리 만들지 않습니다.
+
+### 설정과 개발 정보 표시
+
+- 상단 제목 옆의 48dp 설정 아이콘으로 대화상자를 열고 `개발 정보 표시`를 켜거나 끕니다. 기존 헤더 안에 배치하며 조작부 높이·카드 크기·행 수는 바꾸지 않습니다.
+- 기본값은 OFF입니다. 마지막 선택을 앱 전용 SharedPreferences에 저장하며 재실행·Activity 재생성에서 복원합니다. 열린 설정 대화상자도 Activity 재생성 시 복원합니다.
+- ON에서는 기존 물리/가상 EV100, 배율, 센서 메타데이터·카메라 상태와 하단 지표를 볼 수 있습니다. OFF에서는 진단 오버레이와 하단 지표·그 위 여백을 모두 `GONE`으로 제거해 라이브뷰가 공간을 사용합니다. 진단 View는 두 빌드에서 모두 생성합니다.
+- 표시 변경은 UI와 저장값만 바꾸며 카메라 재바인딩·노출 요청·초기 AE/AUTO 취소를 호출하지 않습니다. Color/B/W 필터·카드 값·필름 ISO·A/S는 유지합니다. 권한·측정 중·실패·범위 초과 안내는 개발 정보 설정과 무관하게 표시합니다.
 
 ## 노출 계산과 프리뷰 보정
 
@@ -117,7 +143,7 @@ ISO 100 기준 설정 환산값 E = log2(N² / t) - log2(S / 100)
 
 `sceneEv100`은 **16.0으로 고정**되어 있습니다. 초기 AE 추천 설정을 필름 ISO로 환산하는 단계는 있지만, 이미지 밝기 분석이나 보정된 절대 장면 EV 측광은 없습니다. 수동 노출 상태의 조리개·시간·ISO 메타데이터만으로는 실제 장면 밝기를 알 수 없습니다.
 
-debug 화면의 `Physical EV100`, `Virtual EV100`은 현재 다음 내부 계산값입니다.
+개발 정보의 `Physical EV100`, `Virtual EV100`은 현재 다음 내부 계산값입니다.
 
 ```text
 내부 밝기 지표 B = 2 × sceneEv100 - E
@@ -136,7 +162,7 @@ debug 화면의 `Physical EV100`, `Virtual EV100`은 현재 다음 내부 계산
 
 현재 `resolvePhysicalExposureTarget()`은 UI 눈금에 맞춰 물리값을 선택하지 않고 등가값을 직접 계산합니다. ISO는 `SENSOR_INFO_SENSITIVITY_RANGE`로 제한하며, 범위 정보가 없으면 UI 프리셋의 최솟값·최댓값을 사용합니다.
 
-물리 셔터는 `1/1,000,000초 ~ 1/10초`로 제한합니다. 사용자가 카드에서 선택한 가상 셔터는 유지되며, 물리 프리뷰에서 부족한 노출은 ISO와 오버레이로 보정합니다. debug 메타데이터 표시에는 해당 조건에서 `Preview shutter capped at 1/10s`가 추가됩니다. 이 제한은 프리뷰 지연을 줄이기 위한 정책이며 일정 FPS를 보장하지 않습니다.
+물리 셔터는 `1/1,000,000초 ~ 1/10초`로 제한합니다. 사용자가 카드에서 선택한 가상 셔터는 유지되며, 물리 프리뷰에서 부족한 노출은 ISO와 오버레이로 보정합니다. 개발 정보 메타데이터 표시에는 해당 조건에서 `Preview shutter capped at 1/10s`가 추가됩니다. 이 제한은 프리뷰 지연을 줄이기 위한 정책이며 일정 FPS를 보장하지 않습니다.
 
 기기의 `SENSOR_INFO_EXPOSURE_TIME_RANGE`는 읽지만 현재 셔터 제한 함수에서 사용하지 않습니다. 따라서 실제 하드웨어 범위 내 요청이 항상 보장되는 것은 아닙니다. 드라이버가 요청을 제한하거나 거부할 수 있으므로 요청값과 실제 메타데이터를 구분해야 합니다.
 
@@ -259,6 +285,16 @@ Windows PowerShell에서 debug APK 빌드:
 
 A/S 우선순위 추가에서는 같은 명령으로 빌드·테스트·lint를 검증했고 JVM 테스트 28개가 통과했습니다. 양쪽 축의 계산과 경계 방향, 모드 기본값·저장 코드 복원, S의 준비 셔터 1/60s, 진행 중 우선순위 변경에 따른 취소와 늦은 결과 차단을 추가 확인했습니다. 기존 lint 경고 39건은 남아 있습니다. A/S 검증 시점에는 `emulator-5554`가 연결되어 있지 않아 새 선택 UI의 실행 확인은 하지 못했습니다.
 
+같은 날 개발 정보 설정·서명 구성 통합 후 `assembleDebug assembleRelease testDebugUnitTest lintDebug lintRelease "-Pkotlin.compiler.execution.strategy=in-process"`가 성공했습니다. JVM 테스트 28개가 통과했고 debug/release lint 모두 기존 경고 39건이며 오류는 없습니다. 이 프로젝트에는 `testReleaseUnitTest` 태스크가 없어 release는 빌드·lint와 아래 실행 검사로 구분했습니다.
+
+서명 값이 없는 환경에서 unsigned APK 생성과 `apksigner`의 서명 미검출을 확인했습니다. 그 직후 비밀이 아닌 alias 하나만 임시 환경변수로 넣은 `assembleRelease`는 `--rerun-tasks` 없이도 별도 검증 의존 태스크에서 거부되었습니다. 임시 환경 복원 뒤에는 `packageRelease UP-TO-DATE` 상태에서도 검증 태스크가 실행되어 정상 성공했습니다. 배포 키로 서명하거나 기존 배포 인증서와의 키 일치를 검증한 결과는 아닙니다.
+
+기존 Medium_Phone AVD를 창 없이 실행한 `emulator-5556`(1080×2400, 수동 제어 미지원 AE 경로)에서 debug와 release UI를 확인했습니다. release는 unsigned 원본의 SHA-256을 보존하고 `app/build/ui-validation/app-release-ui-test-debug-signed.apk`라는 별도 복사본에 기존 debug 키만 적용했습니다. 이 복사본은 UI 검증 전용이며 배포용 APK가 아닙니다.
+
+두 빌드에서 개발 정보 ON/OFF, 물리·가상 EV와 AE 메타데이터 표시, 사용자 상태 안내 유지, Color/B/W 병행, 카드 값·좌표 유지와 마지막 선택 저장을 확인했습니다. OFF의 프리뷰 높이는 1185px, ON은 991px로 지표와 여백이 숨겨질 때 공간이 복구되었습니다. debug는 A/ISO 100, release는 S/ISO 200에서도 설정 변경 전후 카드와 조작부 좌표가 같았습니다. 설정 경로에 카메라 재바인딩·노출 요청·AE/AUTO 취소 호출이 없음을 코드로 대조했으며, 실제 표시 프레임의 동기화를 보장하는 검증은 아닙니다. XML·화면·검사 로그는 Git에서 제외된 `app/build/settings-smoke-*` 등에 저장했습니다.
+
+백그라운드 복귀 검사와 별도로, 두 빌드에서 화면 밀도 변경으로 Activity를 재생성한 뒤 카드 값·좌표·열린 설정 대화상자·ON 상태가 복원되는 것을 확인했습니다. 화면 밀도는 원래 값으로 되돌렸습니다. 강제 종료 후 새 프로세스 PID로 재실행했을 때도 개발 정보 ON 선택을 유지했습니다. 실기기·작은 화면·큰 글꼴 및 수동 센서 제어 지원 기기는 이번 실행 검증 범위에 포함하지 않습니다.
+
 실기기에서는 밝고 어두운 환경의 초기 선택과 범위 초과 표시, 수렴 지연·메타데이터 누락 시 fallback, 준비 중 카드 조작과 중단·복귀, 권한 거부·재허용, ISO 125 등 중간값의 재실행 복원, 미지원 기기 AE 프리뷰, 큰 잔여 보정 상태의 반복 스와이프와 Color/B/W 병행을 확인해야 합니다.
 
 AUTO는 f/8 등 현재 조리개에서의 재측광, 완료 후 장면 변경 시 카드 고정, 연속 클릭, 측정·적용·복원 중 카드/스톱/B/W 조작, 미수렴 및 수동 적용 실패 후 이전 프리뷰 복원, 복원 도중 중단·Activity 재생성, 권한 재허용과 좁은 화면·큰 글꼴의 버튼 배치를 확인해야 합니다.
@@ -269,7 +305,9 @@ A/S에서는 선택만 바꿨을 때 카드·노출 요청 유지, S AUTO의 셔
 
 ## 배포와 협업
 
-- 서명된 APK는 Android Studio의 서명 APK 생성 기능 등으로 만듭니다. 현재 `app/build.gradle.kts`에는 release 서명 설정이 없으므로 `assembleRelease`만으로 배포용 서명 APK가 준비된다고 가정하지 않습니다.
+- release 서명 값은 Git에서 제외된 루트 `local.properties`의 `release.storeFile`, `release.storePassword`, `release.keyAlias`, `release.keyPassword`에서 읽습니다. 동일 순서의 환경변수 `LIGHTMETER_RELEASE_STORE_FILE`, `LIGHTMETER_RELEASE_STORE_PASSWORD`, `LIGHTMETER_RELEASE_KEY_ALIAS`, `LIGHTMETER_RELEASE_KEY_PASSWORD`가 설정되면 해당 속성보다 우선합니다. 상대 키 경로는 저장소 루트 기준입니다. 기존 릴리즈의 app 모듈 기준 상대경로를 쓰던 환경은 조정해야 하며, 기존 키의 절대경로 사용을 권장합니다. 값·키 파일을 문서나 로그에 출력하지 않습니다.
+- 네 값이 모두 있으면 기존 키로 release를 서명합니다. 일부만 있으면 `packageRelease`가 실패하며, 전혀 없으면 `assembleRelease`는 `app/build/outputs/apk/release/app-release-unsigned.apk`를 생성합니다. unsigned APK는 설치·업데이트용 배포물이 아닙니다. 키를 새로 만들거나 debug 키로 release를 대신 서명하지 않습니다.
+- 서명 키 파일(`*.jks`, `*.keystore`, `*.p12`, `*.pfx`)과 `local.properties`는 Git에서 제외합니다. ignore만으로 기존 추적 파일이 제거되는 것은 아니므로 커밋 전 대상도 확인합니다.
 - 기존 앱을 업데이트하려면 같은 서명 키를 사용하고 `versionCode`를 증가시킵니다. 배포 태그와 실제 APK의 소스·버전을 맞춥니다.
 - APK는 Git에 커밋하지 않고 GitHub Release 자산으로 첨부합니다. 서명 키와 비밀번호도 저장소에 추가하지 않습니다.
 - `v1.0.1`은 전체화면·컷아웃 회피 요청·조작부 높이 개선을 포함한 배포 이력입니다. 새로운 변경이 자동으로 기존 태그나 APK에 반영되지는 않습니다.

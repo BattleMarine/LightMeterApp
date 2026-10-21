@@ -7,6 +7,10 @@ build/
 .idea/
 *.iml
 local.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
 
 # Kotlin/Java
 *.class
