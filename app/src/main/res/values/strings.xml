@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">LightMeter</string>
+    <string name="settings_title">설정</string>
+    <string name="show_developer_info">개발 정보 표시</string>
+    <string name="settings_close">닫기</string>
     <string name="auto_meter_label" translatable="false">AUTO</string>
     <string name="priority_a_label" translatable="false">A</string>
     <string name="priority_s_label" translatable="false">S</string>

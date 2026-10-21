@@ -8,4 +8,9 @@
         <item name="android:statusBarColor">@color/background</item>
         <item name="android:windowActionModeOverlay">true</item>
     </style>
+    <style name="SettingsDialogTheme" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="colorAccent">#D6A84F</item>
+        <item name="android:colorBackground">#1C2028</item>
+        <item name="android:textColorPrimary">#F5F1E8</item>
+    </style>
 </resources>

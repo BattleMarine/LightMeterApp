@@ -38,6 +38,8 @@ import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.widget.AppCompatImageButton
 import androidx.appcompat.widget.SwitchCompat
 import androidx.appcompat.widget.AppCompatButton
 import androidx.appcompat.widget.AppCompatRadioButton
@@ -159,6 +161,7 @@ class MainActivity : AppCompatActivity() {
         getSharedPreferences("preview_preferences", Context.MODE_PRIVATE)
     }
     private var isBlackAndWhitePreview = false
+    private var showDeveloperInfo = false
     private val blackAndWhitePreviewPaint = Paint().apply {
         colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
     }
@@ -172,6 +175,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var targetMetricValue: TextView
     private lateinit var currentMetricValue: TextView
     private lateinit var offsetMetricValue: TextView
+    private lateinit var developerOverlay: View
+    private lateinit var developerInfoSection: View
+    private var settingsDialog: AlertDialog? = null
+    private var latestCameraStatus = "Waiting for camera"
     private lateinit var apertureDialCard: DialValueCard
     private lateinit var shutterDialCard: DialValueCard
     private lateinit var isoDialCard: DialValueCard
@@ -256,9 +263,13 @@ class MainActivity : AppCompatActivity() {
         }
         enterFullscreenMode()
         isBlackAndWhitePreview = previewPreferences.getBoolean("black_and_white", false)
+        showDeveloperInfo = savedInstanceState?.getBoolean("show_developer_info") ?: runCatching {
+            previewPreferences.getBoolean("show_developer_info", false)
+        }.getOrDefault(false)
         restoreFilmSettings(savedInstanceState)
         setContentView(createContentView())
         refreshExposureReadouts()
+        if (savedInstanceState?.getBoolean("settings_open") == true) showSettingsDialog()
 
         if (!hasCameraPermission()) {
             updateCameraStatus("Requesting camera permission")
@@ -283,7 +294,16 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onDestroy() {
+        settingsDialog?.setOnDismissListener(null)
+        settingsDialog?.dismiss()
+        settingsDialog = null
+        super.onDestroy()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("show_developer_info", showDeveloperInfo)
+        outState.putBoolean("settings_open", settingsDialog?.isShowing == true)
         outState.putString("step_mode", adjustmentStepLabel)
         outState.putString("priority_mode", exposurePriority.code)
         outState.putDouble("card_aperture", activeDialPresetSet.apertureValues[apertureIndex])
@@ -372,11 +392,53 @@ class MainActivity : AppCompatActivity() {
 
     private fun appHeader(): View {
         return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(label("LightMeter", 28f, "#F5F1E8", bold = true))
-            addView(space(4))
-            addView(label("Manual exposure assistant", 14f, "#AEB6C3"))
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(label("LightMeter", 28f, "#F5F1E8", bold = true))
+                addView(space(4))
+                addView(label("Manual exposure assistant", 14f, "#AEB6C3"))
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(AppCompatImageButton(context).apply {
+                setImageResource(R.drawable.ic_settings)
+                setColorFilter(color("#D6A84F"))
+                val background = android.util.TypedValue()
+                context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, background, true)
+                setBackgroundResource(background.resourceId)
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                contentDescription = getString(R.string.settings_title)
+                tooltipText = contentDescription
+                setOnClickListener { showSettingsDialog() }
+            }, LinearLayout.LayoutParams(dp(48), dp(48)))
         }
+    }
+
+    private fun showSettingsDialog() {
+        if (settingsDialog?.isShowing == true) return
+        settingsDialog = AlertDialog.Builder(this, R.style.SettingsDialogTheme)
+            .setTitle(R.string.settings_title)
+            .setMultiChoiceItems(arrayOf(getString(R.string.show_developer_info)),
+                booleanArrayOf(showDeveloperInfo)) { _, _, checked ->
+                showDeveloperInfo = checked
+                previewPreferences.edit { putBoolean("show_developer_info", checked) }
+                updateDeveloperInfoVisibility()
+            }
+            .setPositiveButton(R.string.settings_close, null)
+            .create().also { dialog ->
+                dialog.setOnDismissListener {
+                    settingsDialog = null
+                    enterFullscreenMode()
+                }
+                dialog.show()
+            }
+    }
+
+    private fun updateDeveloperInfoVisibility() {
+        val visibility = if (showDeveloperInfo) View.VISIBLE else View.GONE
+        developerOverlay.visibility = visibility
+        developerInfoSection.visibility = visibility
+        if (showDeveloperInfo) refreshExposureReadouts()
     }
 
     private fun liveViewPanel(): View {
@@ -420,9 +482,10 @@ class MainActivity : AppCompatActivity() {
 
             previewFrame.addView(previewView)
             previewFrame.addView(simulationTintView)
-            if (BuildConfig.DEBUG) {
-                previewFrame.addView(liveOverlay())
+            developerOverlay = liveOverlay().apply {
+                visibility = if (showDeveloperInfo) View.VISIBLE else View.GONE
             }
+            previewFrame.addView(developerOverlay)
             exposureStatusText = label("", 13f, "#F5F1E8").apply {
                 setBackgroundColor(color("#CC111318"))
                 setPadding(dp(8), dp(6), dp(8), dp(6))
@@ -434,10 +497,13 @@ class MainActivity : AppCompatActivity() {
                 Gravity.BOTTOM
             ))
             addView(previewFrame)
-            if (BuildConfig.DEBUG) {
+            developerInfoSection = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = if (showDeveloperInfo) View.VISIBLE else View.GONE
                 addView(space(10))
                 addView(evStrip())
             }
+            addView(developerInfoSection)
         }
     }
 
@@ -473,7 +539,7 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.VERTICAL
                 addView(label("Live View", 13f, "#D6A84F", bold = true))
                 addView(space(4))
-                liveStatusText = label("Waiting for camera", 12f, "#AEB6C3")
+                liveStatusText = label(latestCameraStatus, 12f, "#AEB6C3")
                 addView(liveStatusText)
             }
             addView(
@@ -820,9 +886,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshExposureReadouts() {
-        val snapshot = buildExposureSnapshot()
-
-        if (BuildConfig.DEBUG) {
+        if (showDeveloperInfo) {
+            val snapshot = buildExposureSnapshot()
             liveEvValueText.text = "Physical EV100 ${formatEv(snapshot.physicalBrightnessEv100)}"
             liveOffsetText.text = "Virtual EV100 ${formatEv(snapshot.virtualBrightnessEv100)} | Preview ${formatMultiplier(snapshot.virtualBrightnessEv100 - snapshot.physicalBrightnessEv100)}"
             liveReadoutText.text = latestCaptureSummary
@@ -1500,6 +1565,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateCameraStatus(message: String) {
+        latestCameraStatus = message
         if (!::liveStatusText.isInitialized) {
             return
         }
