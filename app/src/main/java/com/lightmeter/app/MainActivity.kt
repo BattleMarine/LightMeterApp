@@ -67,13 +67,10 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : AppCompatActivity() {
     private val sceneEv100 = 16.0
-    private val minimumManualShutterSeconds = 1.0 / 1_000_000.0
-    private val maximumPreviewShutterSeconds = 1.0 / 10.0
 
     private data class DialPresetSet(
         val apertureLabels: List<String>,
@@ -111,16 +108,8 @@ class MainActivity : AppCompatActivity() {
             1.0, 1.2, 1.4, 1.7, 2.0, 2.4, 2.8, 3.5, 4.0, 4.8,
             5.6, 6.7, 8.0, 9.5, 11.0, 13.0, 16.0, 19.0, 22.0, 27.0, 32.0
         ),
-        shutterLabels = listOf(
-            "1/2", "1/2.5", "1/3", "1/4", "1/5", "1/6", "1/8", "1/10", "1/13", "1/15",
-            "1/20", "1/25", "1/30", "1/40", "1/50", "1/60", "1/80", "1/100", "1/125", "1/160",
-            "1/200", "1/250", "1/320", "1/400", "1/500", "1/640", "1/800", "1/1000", "1/1250", "1/1600", "1/2000"
-        ),
-        shutterValues = listOf(
-            0.5, 0.4, 1.0 / 3.0, 0.25, 0.2, 1.0 / 6.0, 0.125, 0.1, 1.0 / 13.0, 1.0 / 15.0,
-            1.0 / 20.0, 1.0 / 25.0, 1.0 / 30.0, 1.0 / 40.0, 1.0 / 50.0, 1.0 / 60.0, 1.0 / 80.0, 1.0 / 100.0, 1.0 / 125.0, 1.0 / 160.0,
-            1.0 / 200.0, 1.0 / 250.0, 1.0 / 320.0, 1.0 / 400.0, 1.0 / 500.0, 1.0 / 640.0, 1.0 / 800.0, 1.0 / 1000.0, 1.0 / 1250.0, 1.0 / 1600.0, 1.0 / 2000.0
-        ),
+        shutterLabels = HalfStopShutterPreset.labels,
+        shutterValues = HalfStopShutterPreset.seconds,
         isoLabels = listOf("25", "35", "50", "70", "100", "140", "200", "280", "400", "560", "800", "1100", "1600", "2200", "3200", "4500", "6400", "9000", "12800", "18000", "25600"),
         isoValues = listOf(25, 35, 50, 70, 100, 140, 200, 280, 400, 560, 800, 1100, 1600, 2200, 3200, 4500, 6400, 9000, 12800, 18000, 25600)
     )
@@ -1071,6 +1060,13 @@ class MainActivity : AppCompatActivity() {
             fallbackToAutoPreview("재측광 실패 · 자동 프리뷰")
             return
         }
+        if (previous.expected.aeMode == CaptureRequest.CONTROL_AE_MODE_OFF &&
+            (!supportsManualSensor || previewShutterBounds()?.containsNanos(previous.expected.nanos) != true)) {
+            oneShotMetering.cancel()
+            previousPreview = null
+            fallbackToAutoPreview("이전 설정 복원 실패 · 지원 셔터 범위 사용 불가 · 자동 프리뷰")
+            return
+        }
         oneShotMetering.restore()
         plainAutoPreview = previous.plainAuto
         exposureNotice = message
@@ -1199,6 +1195,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun fallbackToAutoPreview(message: String) {
+        previewShutterLimitReached = false
         initialSelection = null
         initialMeteringCards = null
         startupPending = false
@@ -1213,6 +1210,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyRequestedCameraState(selection: ExposureSelection? = null) {
         val camera = activeCamera ?: return
         if (!isResumedForCamera) return
+        previewShutterLimitReached = false
         showExposureStatus("설정 적용 중…")
 
         val targetSnapshot = buildExposureSnapshot(selection)
@@ -1220,6 +1218,12 @@ class MainActivity : AppCompatActivity() {
         var residualEv = targetSnapshot.virtualBrightnessEv100 - targetSnapshot.physicalBrightnessEv100
 
         if (supportsManualSensor) {
+            val shutterBounds = previewShutterBounds()
+            if (shutterBounds == null) {
+                if (oneShotMetering.busy) restoreOneShotPreview("재측광 실패 · 지원 셔터 범위 사용 불가")
+                else fallbackToAutoPreview("지원 셔터 범위 사용 불가 · 자동 프리뷰")
+                return
+            }
             val requestedAperture = if (selection?.priority == ExposurePriority.SHUTTER)
                 activeDialPresetSet.apertureValues[selection.index] else activeDialPresetSet.apertureValues[apertureIndex]
             val requestedShutterSeconds = if (selection?.priority == ExposurePriority.APERTURE)
@@ -1232,7 +1236,8 @@ class MainActivity : AppCompatActivity() {
                 requestedAperture = requestedAperture,
                 requestedShutterSeconds = requestedShutterSeconds,
                 requestedIso = requestedIso,
-                physicalAperture = physicalAperture
+                physicalAperture = physicalAperture,
+                shutterBounds = shutterBounds
             )
             previewShutterLimitReached = physicalTarget.shutterLimitedForPreview
             val physicalBrightnessAfterRequest = brightnessForPhysical(
@@ -1242,8 +1247,7 @@ class MainActivity : AppCompatActivity() {
             )
             residualEv = targetSnapshot.virtualBrightnessEv100 - physicalBrightnessAfterRequest
 
-            val exposureNanos = (physicalTarget.shutterSeconds * 1_000_000_000.0).roundToLong()
-            val finalExposureNanos = exposureNanos
+            val finalExposureNanos = shutterBounds.clampNanos(physicalTarget.shutterSeconds)
             val finalIso = physicalTarget.iso
 
             val optionsBuilder = CaptureRequestOptions.Builder()
@@ -1303,7 +1307,8 @@ class MainActivity : AppCompatActivity() {
         requestedAperture: Double,
         requestedShutterSeconds: Double,
         requestedIso: Int,
-        physicalAperture: Double
+        physicalAperture: Double,
+        shutterBounds: PreviewShutterBounds
     ): PhysicalExposureTarget {
         val targetExposureFactor = exposureFactorForSetting(
             requestedAperture,
@@ -1314,7 +1319,7 @@ class MainActivity : AppCompatActivity() {
         val isoRange = sensitivityRange
         val minimumIso = isoRange?.lower ?: activeDialPresetSet.isoValues.first()
         val maximumIso = isoRange?.upper ?: activeDialPresetSet.isoValues.last()
-        val previewShutterSeconds = clampShutterForPreview(requestedShutterSeconds)
+        val previewShutterSeconds = shutterBounds.clampSeconds(requestedShutterSeconds)
         val requiredIsoAtPreviewShutter = requiredIsoForTargetExposure(
             physicalAperture = physicalAperture,
             shutterSeconds = previewShutterSeconds,
@@ -1322,7 +1327,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         // The virtual exposure keeps the user's shutter selection. The physical preview is
-        // limited to 1/10s so a high virtual exposure never stalls the camera preview.
+        // limited by both the preview policy and the sensor's supported time range.
         val boundedIso = requiredIsoAtPreviewShutter
             .roundToInt()
             .coerceIn(minimumIso, maximumIso)
@@ -1335,7 +1340,7 @@ class MainActivity : AppCompatActivity() {
                 iso = boundedIso
             )
         }
-        val shutterSeconds = clampShutterForPreview(shutterBeforePreviewLimit)
+        val shutterSeconds = shutterBounds.clampSeconds(shutterBeforePreviewLimit)
 
         // A shutter limited by the sensor range can require a different ISO. Recalculate once
         // from the final shutter so the residual is only what the hardware truly cannot express.
@@ -1349,8 +1354,8 @@ class MainActivity : AppCompatActivity() {
             aperture = physicalAperture,
             shutterSeconds = shutterSeconds,
             iso = iso,
-            shutterLimitedForPreview = requestedShutterSeconds > maximumPreviewShutterSeconds ||
-                shutterBeforePreviewLimit > maximumPreviewShutterSeconds,
+            shutterLimitedForPreview = shutterBounds.limits(requestedShutterSeconds) ||
+                shutterBounds.limits(shutterBeforePreviewLimit),
             residualEv = targetExposureFactor - exposureFactorForSetting(
                 physicalAperture,
                 shutterSeconds,
@@ -1381,12 +1386,8 @@ class MainActivity : AppCompatActivity() {
         return (physicalAperture * physicalAperture) / 2.0.pow(requiredSettingEv100)
     }
 
-    private fun clampShutterForPreview(shutterSeconds: Double): Double {
-        return shutterSeconds.coerceIn(
-            minimumManualShutterSeconds,
-            maximumPreviewShutterSeconds
-        )
-    }
+    private fun previewShutterBounds(): PreviewShutterBounds? =
+        PreviewShutterBounds.fromSensorRange(exposureTimeRange?.lower, exposureTimeRange?.upper)
 
     private fun chooseApertureForDevice(requestedAperture: Double): Float? {
         if (availableApertures.isEmpty()) {
@@ -1534,7 +1535,7 @@ class MainActivity : AppCompatActivity() {
             parts += exposureState
         }
         if (previewShutterLimitReached) {
-            parts += "Preview shutter capped at 1/10s"
+            parts += "Preview shutter limited by policy/device range"
         }
 
         if (parts.isEmpty()) {
