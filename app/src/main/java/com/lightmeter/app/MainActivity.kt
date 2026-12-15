@@ -7,14 +7,14 @@ import android.animation.ObjectAnimator
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Canvas
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
-import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.RectF
-import android.graphics.Shader
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
@@ -26,6 +26,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Build
 import android.util.Range
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -34,13 +35,11 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ArrayAdapter
 import android.widget.LinearLayout
-import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.AppCompatImageButton
-import androidx.appcompat.widget.SwitchCompat
 import androidx.appcompat.widget.AppCompatButton
 import androidx.appcompat.widget.AppCompatRadioButton
 import android.widget.RadioGroup
@@ -51,7 +50,10 @@ import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -60,7 +62,12 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.doOnLayout
+import androidx.core.graphics.toColorInt
+import androidx.core.widget.TextViewCompat
 import android.view.animation.DecelerateInterpolator
+import java.util.concurrent.Executors
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.max
@@ -70,7 +77,14 @@ import kotlin.math.roundToInt
 
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : AppCompatActivity() {
-    private val sceneEv100 = 16.0
+    private val liveMeter = LiveMeter()
+    private val meterExecutor = Executors.newSingleThreadExecutor()
+    private var analysis: ImageAnalysis? = null
+    private var lastAppliedCompensation = 0
+    private val expireMeter = Runnable {
+        liveMeter.reset()
+        refreshExposureReadouts()
+    }
 
     private data class DialPresetSet(
         val apertureLabels: List<String>,
@@ -79,7 +93,12 @@ class MainActivity : AppCompatActivity() {
         val shutterValues: List<Double>,
         val isoLabels: List<String>,
         val isoValues: List<Int>
-    )
+    ) {
+        fun withFilmIso(iso: Int): DialPresetSet {
+            val values = StartupExposure.withFilmIso(isoValues, iso)
+            return if (values === isoValues) this else copy(isoLabels = values.map(Int::toString), isoValues = values)
+        }
+    }
 
     private val oneStopPreset = DialPresetSet(
         apertureLabels = listOf(
@@ -156,6 +175,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private lateinit var previewView: PreviewView
+    private lateinit var analogMeter: AnalogMeterView
     private lateinit var simulationTintView: View
     private lateinit var liveStatusText: TextView
     private lateinit var liveEvValueText: TextView
@@ -182,6 +202,7 @@ class MainActivity : AppCompatActivity() {
 
     private var isResumedForCamera = false
     private var cameraLoading = false
+    private var cameraOpen = false
     private var cameraGeneration = 0L
     private var startupPending = true
     private var plainAutoPreview = false
@@ -203,7 +224,8 @@ class MainActivity : AppCompatActivity() {
         val options: CaptureRequestOptions,
         val expected: ExpectedExposureRequest,
         val phase: ExposureRequestGate.Phase,
-        val plainAuto: Boolean
+        val plainAuto: Boolean,
+        val shutterLimited: Boolean
     )
 
     private var cameraProvider: ProcessCameraProvider? = null
@@ -216,7 +238,6 @@ class MainActivity : AppCompatActivity() {
     private var latestPhysicalAperture: Double? = null
     private var latestPhysicalShutterSeconds: Double? = null
     private var latestPhysicalIso: Int? = null
-    private var previewResidualEv: Double = 0.0
     private var previewShutterLimitReached = false
     private val simulationTintHandler = Handler(Looper.getMainLooper())
     private var pendingSimulationTintEv: Double = 0.0
@@ -251,7 +272,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
         enterFullscreenMode()
-        isBlackAndWhitePreview = previewPreferences.getBoolean("black_and_white", false)
+        isBlackAndWhitePreview = savedInstanceState?.getBoolean("black_and_white") ?: runCatching {
+            previewPreferences.getBoolean("black_and_white", false)
+        }.getOrDefault(false)
         showDeveloperInfo = savedInstanceState?.getBoolean("show_developer_info") ?: runCatching {
             previewPreferences.getBoolean("show_developer_info", false)
         }.getOrDefault(false)
@@ -260,7 +283,7 @@ class MainActivity : AppCompatActivity() {
         refreshExposureReadouts()
         if (savedInstanceState?.getBoolean("settings_open") == true) showSettingsDialog()
 
-        if (!hasCameraPermission()) {
+        if (savedInstanceState == null && !hasCameraPermission()) {
             updateCameraStatus("Requesting camera permission")
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
@@ -284,6 +307,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        meterExecutor.shutdown()
         settingsDialog?.setOnDismissListener(null)
         settingsDialog?.dismiss()
         settingsDialog = null
@@ -291,6 +315,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("black_and_white", isBlackAndWhitePreview)
+        outState.putInt("film_iso", activeDialPresetSet.isoValues[isoIndex])
         outState.putBoolean("show_developer_info", showDeveloperInfo)
         outState.putBoolean("settings_open", settingsDialog?.isShowing == true)
         outState.putString("step_mode", adjustmentStepLabel)
@@ -309,7 +335,7 @@ class MainActivity : AppCompatActivity() {
             previewPreferences.getString("exposure_priority", null)
         }.getOrNull())
         val presets = listOf(oneStopPreset, halfStopPreset, thirdStopPreset)
-        val savedIso = runCatching {
+        val savedIso = savedState?.takeIf { it.containsKey("film_iso") }?.getInt("film_iso") ?: runCatching {
             if (previewPreferences.contains("film_iso")) previewPreferences.getInt("film_iso", 100) else null
         }.getOrNull()
         val (presetIndex, restoredIsoIndex) = StartupExposure.restoreFilmIso(
@@ -318,9 +344,8 @@ class MainActivity : AppCompatActivity() {
         val modeLabels = listOf("1stop", "1/2stop", "1/3stop")
         val savedModeIndex = modeLabels.indexOf(savedState?.getString("step_mode"))
         val filmIso = presets[presetIndex].isoValues[restoredIsoIndex]
-        val chosenPreset = savedModeIndex.takeIf { it >= 0 && filmIso in presets[it].isoValues }
-            ?: presetIndex
-        activeDialPresetSet = presets[chosenPreset]
+        val chosenPreset = savedModeIndex.takeIf { it >= 0 } ?: presetIndex
+        activeDialPresetSet = presets[chosenPreset].withFilmIso(filmIso)
         adjustmentStepLabel = modeLabels[chosenPreset]
         isoIndex = activeDialPresetSet.isoValues.indexOf(filmIso)
         apertureIndex = nearestIndexDouble(activeDialPresetSet.apertureValues,
@@ -338,6 +363,11 @@ class MainActivity : AppCompatActivity() {
             exposureNotice = "재측광 취소 · 이전 설정 유지"
         }
         cameraGeneration++
+        cameraOpen = false
+        analysis?.clearAnalyzer()
+        analysis = null
+        clearMeter()
+        lastAppliedCompensation = 0
         initialSelection = null
         initialMeteringCards = null
         cameraLoading = false
@@ -364,34 +394,52 @@ class MainActivity : AppCompatActivity() {
     private fun createContentView(): View {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(color("#111318"))
-            setPadding(dp(14), dp(14), dp(14), dp(14))
+            isMotionEventSplittingEnabled = false
+            setBackgroundColor(getColor(R.color.background))
+            val bottomPad = dp(if (shortScreen) 8 else if (compactScreen) 12 else 20)
+            setPadding(0, 0, 0, bottomPad)
             layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
+                val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout())
+                val gestures = insets.getInsets(WindowInsetsCompat.Type.systemGestures())
+                view.setPadding(safe.left, safe.top, safe.right,
+                    max(bottomPad, max(safe.bottom, gestures.bottom)))
+                insets
+            }
             addView(appHeader())
-            addView(space(10))
             addView(liveViewPanel())
-            addView(space(10))
             addView(controlPanel())
         }
     }
+
+    private val shortScreen get() = resources.configuration.screenHeightDp <= 545
+    private val compactScreen get() = resources.configuration.screenHeightDp <= 690
+    private val narrowScreen get() = resources.configuration.screenWidthDp < 360
 
     private fun appHeader(): View {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(label("LightMeter", 28f, "#F5F1E8", bold = true))
-                addView(space(4))
-                addView(label("Manual exposure assistant", 14f, "#AEB6C3"))
-            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            setPadding(dp(if (narrowScreen) 10 else 14), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(if (shortScreen) 48 else 54))
+            addView(TextView(context).apply {
+                text = getString(R.string.app_name)
+                setTextColor(getColor(R.color.text_primary))
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD_ITALIC)
+                setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_meter_stripes, 0, 0, 0)
+                compoundDrawablePadding = dp(10)
+                setPadding(0, 0, dp(6), 0)
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                fitSingleLine(21)
+            }, LinearLayout.LayoutParams(0, dp(48), 1f))
+            addView(previewColorModeSwitch(), LinearLayout.LayoutParams(dp(79), dp(48)))
+            addView(spaceHorizontal(4))
             addView(AppCompatImageButton(context).apply {
                 setImageResource(R.drawable.ic_settings)
-                setColorFilter(color("#D6A84F"))
+                setColorFilter(getColor(R.color.text_primary))
                 val background = android.util.TypedValue()
                 context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, background, true)
                 setBackgroundResource(background.resourceId)
@@ -433,82 +481,68 @@ class MainActivity : AppCompatActivity() {
     private fun liveViewPanel(): View {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1.2f
-            )
-            setBackgroundColor(color("#1C2028"))
-
-            val previewFrame = FrameLayout(context).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    0,
-                    1f
-                )
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                setMargins(dp(12), 0, dp(12), 0)
             }
-
+            background = roundedSurface(getColor(R.color.meter_background), 3)
+            clipToOutline = true
+            val previewFrame = FrameLayout(context)
             previewView = PreviewView(context).apply {
                 // COMPATIBLE keeps the video in the View hierarchy via TextureView,
                 // so the hardware layer's color filter also processes camera frames.
                 implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                 scaleType = PreviewView.ScaleType.FILL_CENTER
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
             }
             applyPreviewColorMode()
-
             simulationTintView = View(context).apply {
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
                 setBackgroundColor(Color.BLACK)
                 alpha = 0f
             }
-
             previewFrame.addView(previewView)
             previewFrame.addView(simulationTintView)
-            developerOverlay = liveOverlay().apply {
-                visibility = if (showDeveloperInfo) View.VISIBLE else View.GONE
-            }
-            previewFrame.addView(developerOverlay)
-            exposureStatusText = label("", 13f, "#F5F1E8").apply {
-                setBackgroundColor(color("#CC111318"))
-                setPadding(dp(8), dp(6), dp(8), dp(6))
-                maxLines = 2
-                visibility = View.GONE
-            }
-            previewFrame.addView(exposureStatusText, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM
-            ))
-            addView(previewFrame)
-            developerInfoSection = LinearLayout(context).apply {
+
+            // Only the overlay shares space with the status; the video keeps its full bounds.
+            previewFrame.addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                visibility = if (showDeveloperInfo) View.VISIBLE else View.GONE
-                addView(space(10))
-                addView(evStrip())
-            }
-            addView(developerInfoSection)
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                developerOverlay = liveOverlay().apply {
+                    visibility = if (showDeveloperInfo) View.VISIBLE else View.GONE
+                }
+                addView(developerOverlay, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                exposureStatusText = label("", 13f, "#FFFFFF").apply {
+                    background = roundedSurface(color("#ED111518"))
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                    visibility = View.GONE
+                }
+                addView(exposureStatusText, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    setMargins(dp(6), dp(4), dp(6), dp(if (shortScreen) 4 else 12))
+                })
+            })
+            addView(previewFrame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            analogMeter = AnalogMeterView(context)
+            addView(analogMeter, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(if (shortScreen) 59 else 67)))
         }
     }
 
     private fun evStrip(): View {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            setBackgroundColor(color("#252B35"))
+            setPadding(0, dp(8), 0, dp(8))
+            setBackgroundColor(getColor(R.color.meter_background))
             layoutParams = LinearLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             )
 
-            targetMetricValue = metric("Scene", "16.0 EV")
-            currentMetricValue = metric("Physical", "16.0 EV")
-            offsetMetricValue = metric("Virtual", "16.0 EV")
+            targetMetricValue = metric()
+            currentMetricValue = metric()
+            offsetMetricValue = metric()
 
             addView(targetMetricValue)
             addView(currentMetricValue)
@@ -517,142 +551,119 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun liveOverlay(): View {
-        return FrameLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-
-            val topStatus = LinearLayout(context).apply {
+        return android.widget.ScrollView(this).apply {
+            addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                addView(label("Live View", 13f, "#D6A84F", bold = true))
-                addView(space(4))
-                liveStatusText = label(latestCameraStatus, 12f, "#AEB6C3")
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                setBackgroundColor(color("#C0101214"))
+                liveStatusText = label(latestCameraStatus, 12f, "#B6BDC3")
+                liveEvValueText = label("", 18f, "#FF896C", bold = true)
+                liveOffsetText = label("", 13f, "#F5F3ED")
+                liveReadoutText = label("Preview only", 12f, "#B6BDC3")
                 addView(liveStatusText)
-            }
-            addView(
-                topStatus,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP or Gravity.START
-                )
-            )
-
-            val centerStack = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                liveEvValueText = label("Applied EV100 16.0", 40f, "#D6A84F", bold = true).centered()
-                liveOffsetText = label("On target", 13f, "#F5F1E8").centered()
-                liveReadoutText = label("Preview only", 12f, "#AEB6C3").centered()
+                addView(space(4))
                 addView(liveEvValueText)
-                addView(space(6))
+                addView(space(4))
                 addView(liveOffsetText)
-                addView(space(6))
+                addView(space(4))
                 addView(liveReadoutText)
-            }
-            addView(
-                centerStack,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            )
+                developerInfoSection = evStrip().apply {
+                    visibility = if (showDeveloperInfo) View.VISIBLE else View.GONE
+                }
+                addView(developerInfoSection)
+            })
         }
     }
 
     private fun controlPanel(): View {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            setBackgroundColor(color("#1C2028"))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                controlPanelHeightPx()
-            )
-
-            addView(controlHeader())
-            addView(space(10))
-            addView(controlCardsRow())
+            isMotionEventSplittingEnabled = false
+            setPadding(dp(12), 0, dp(12), 0)
+            val gap = if (shortScreen) 8 else if (compactScreen) 12 else 18
+            val cardHeight = if (shortScreen) 114 else if (compactScreen) 130 else 148
+            addView(space(gap))
+            addView(controlCardsRow(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(cardHeight)))
+            addView(space(gap))
+            addView(space(1).apply { setBackgroundColor(color("#C5C7C2")) })
+            addView(space(if (shortScreen) 7 else 14))
+            addView(controlFooter(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)))
         }
     }
 
-    private fun controlPanelHeightPx(): Int {
-        val screenHeightDp = resources.configuration.screenHeightDp
-        val targetDp = when {
-            screenHeightDp >= 840 -> 356
-            screenHeightDp >= 780 -> 344
-            screenHeightDp >= 720 -> 332
-            screenHeightDp >= 660 -> 316
-            else -> 300
-        }
-        return dp(targetDp)
-    }
-
-    private fun controlHeader(): View {
+    private fun controlFooter(): View {
         return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                addView(exposurePriorityControl(), LinearLayout.LayoutParams(0, dp(48), 1f))
-                addView(spaceHorizontal(8))
-                autoMeterButton = AppCompatButton(context).apply {
-                    text = getString(R.string.auto_meter_label)
-                    textSize = 14f
-                    setSingleLine(true)
-                    minWidth = dp(72)
-                    minimumHeight = dp(48)
-                    contentDescription = "현재 우선순위와 필름 ISO로 한 번 재측광"
-                    setOnClickListener { requestOneShotMetering() }
-                }
-                addView(autoMeterButton, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                ))
-                updateAutoMeterButton()
-            })
-            addView(space(4))
-            addView(LinearLayout(context).apply {
-                val stackOptions = resources.configuration.screenWidthDp < 360 ||
-                    resources.configuration.fontScale > 1.3f
-                orientation = if (stackOptions) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isBaselineAligned = false
+            val gap = if (narrowScreen) 5 else 10
+            addView(stepModeSpinner(), LinearLayout.LayoutParams(0, dp(50), 1f))
+            addView(spaceHorizontal(gap))
+            addView(exposurePriorityControl(), LinearLayout.LayoutParams(dp(96), dp(50)))
+            addView(spaceHorizontal(gap))
+            autoMeterButton = AppCompatButton(context).apply {
+                text = getString(R.string.auto_meter_label)
+                typeface = Typeface.DEFAULT_BOLD
+                isAllCaps = false
+                stateListAnimator = null
+                minWidth = 0
+                minimumWidth = 0
+                setTextColor(Color.WHITE)
+                val buttonColors = ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_enabled), intArrayOf()),
+                    intArrayOf(getColor(R.color.accent), color("#737773"))
                 )
-                for (option in listOf(stepModeSpinner(), previewColorModeSwitch())) {
-                    option.minimumHeight = dp(48)
-                    addView(option, LinearLayout.LayoutParams(
-                        if (stackOptions) LinearLayout.LayoutParams.MATCH_PARENT else 0,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        if (stackOptions) 0f else 1f
-                    ))
-                }
-            })
+                background = RippleDrawable(ColorStateList.valueOf(0x33000000),
+                    roundedSurface(getColor(R.color.accent)).apply { setColor(buttonColors) }, null)
+                setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_scan_line, 0, 0, 0)
+                compoundDrawablePadding = dp(if (narrowScreen) 6 else 8)
+                centerIconLabel(if (narrowScreen) 15 else 17)
+                contentDescription = getString(R.string.auto_meter_description)
+                setOnClickListener { requestOneShotMetering() }
+            }
+            addView(autoMeterButton, LinearLayout.LayoutParams(0, dp(50), 1.22f))
+            updateAutoMeterButton()
         }
     }
 
     private fun previewColorModeSwitch(): View {
-        return SwitchCompat(this).apply {
+        return androidx.appcompat.widget.AppCompatToggleButton(this).apply {
+            textOn = "B/W"
+            textOff = "Color"
             isChecked = isBlackAndWhitePreview
-            text = if (isChecked) "B/W" else "Color"
-            textSize = 14f
-            setTextColor(color("#F5F1E8"))
-            switchPadding = dp(8)
-            showText = false
-            contentDescription = "Black and white preview"
-            ViewCompat.setStateDescription(this, text)
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            stateListAnimator = null
+            background = RippleDrawable(ColorStateList.valueOf(0x22000000), null,
+                roundedSurface(Color.WHITE))
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(getColor(R.color.text_primary))
+            compoundDrawablePadding = dp(7)
+            centerIconLabel(14)
+            fun updateAppearance() {
+                text = if (isChecked) textOn else textOff
+                val swatch = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setSize(dp(15), dp(15))
+                    if (isBlackAndWhitePreview) {
+                        orientation = GradientDrawable.Orientation.TL_BR
+                        colors = intArrayOf(Color.BLACK, Color.BLACK, Color.WHITE, Color.WHITE)
+                        setStroke(dp(1), color("#969697"))
+                    } else {
+                        gradientType = GradientDrawable.SWEEP_GRADIENT
+                        colors = intArrayOf(color("#FBCB47"), color("#87DC7B"), color("#2EDCD0"),
+                            color("#498BFF"), color("#E18EFF"), color("#FF6460"), color("#FBCB47"))
+                    }
+                }
+                setCompoundDrawablesWithIntrinsicBounds(swatch, null, null, null)
+                ViewCompat.setStateDescription(this, text)
+            }
+            contentDescription = getString(R.string.preview_color_description)
+            updateAppearance()
             setOnCheckedChangeListener { _, checked ->
                 isBlackAndWhitePreview = checked
-                text = if (checked) "B/W" else "Color"
-                ViewCompat.setStateDescription(this, text)
+                updateAppearance()
                 applyPreviewColorMode()
                 previewPreferences.edit { putBoolean("black_and_white", checked) }
             }
@@ -662,6 +673,8 @@ class MainActivity : AppCompatActivity() {
     private fun exposurePriorityControl(): View {
         priorityGroup = RadioGroup(this).apply {
             orientation = RadioGroup.HORIZONTAL
+            background = roundedSurface(getColor(R.color.surface))
+            isBaselineAligned = false
             isSaveEnabled = false
             for (priority in ExposurePriority.entries) {
                 addView(AppCompatRadioButton(context).apply {
@@ -673,12 +686,11 @@ class MainActivity : AppCompatActivity() {
                         R.string.priority_a_label else R.string.priority_s_label)
                     contentDescription = getString(if (priority == ExposurePriority.APERTURE)
                         R.string.priority_a_description else R.string.priority_s_description)
-                    textSize = 14f
                     gravity = Gravity.CENTER
-                    setPadding(dp(8), 0, dp(8), 0)
-                    setSingleLine(true)
+                    setPadding(0, 0, 0, 0)
+                    fitSingleLine(18)
                     minWidth = dp(48)
-                }, RadioGroup.LayoutParams(0, dp(48), 1f))
+                }, RadioGroup.LayoutParams(0, dp(50), 1f))
             }
             val selected = (0 until childCount).map { getChildAt(it) }
                 .first { it.tag == exposurePriority }
@@ -698,8 +710,9 @@ class MainActivity : AppCompatActivity() {
         for (index in 0 until priorityGroup.childCount) {
             (priorityGroup.getChildAt(index) as AppCompatRadioButton).apply {
                 val selected = tag == exposurePriority
-                setBackgroundColor(color(if (selected) "#D6A84F" else "#252B35"))
-                setTextColor(color(if (selected) "#111318" else "#F5F1E8"))
+                background = if (selected) roundedSurface(color("#202322")) else null
+                typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(if (selected) Color.WHITE else color("#3F4342"))
             }
         }
     }
@@ -734,31 +747,48 @@ class MainActivity : AppCompatActivity() {
 
     private fun stepModeSpinner(): View {
         val modes = listOf("1stop", "1/2stop", "1/3stop")
-        return Spinner(this).apply {
-            val adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_item,
-                modes
-            )
+        val captions = modes.map { it.replace("stop", " stop") }
+        return androidx.appcompat.widget.AppCompatSpinner(this, android.widget.Spinner.MODE_DROPDOWN).apply {
+            val adapter = object : ArrayAdapter<String>(this@MainActivity,
+                android.R.layout.simple_spinner_item, captions) {
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    val label = convertView as? TextView ?: TextView(parent.context).apply {
+                        layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50))
+                        setTextColor(getColor(R.color.text_primary))
+                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                        setCompoundDrawablesWithIntrinsicBounds(0, 0, R.drawable.ic_expand_more, 0)
+                        TextViewCompat.setCompoundDrawableTintList(this, ColorStateList.valueOf(currentTextColor))
+                        compoundDrawablePadding = dp(5)
+                        centerIconLabel(if (narrowScreen) 13 else 14)
+                    }
+                    label.text = getItem(position)
+                    return label
+                }
+
+                override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    return (super.getDropDownView(position, convertView, parent) as TextView).apply {
+                        setTextColor(getColor(R.color.text_primary))
+                        minHeight = dp(48)
+                        setPadding(dp(12), 0, dp(8), 0)
+                        fitSingleLine(14)
+                    }
+                }
+            }
             adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
             this.adapter = adapter
+            background = null
+            setPadding(0, 0, 0, 0)
+            dropDownWidth = dp(168)
+            setPopupBackgroundDrawable(roundedSurface(getColor(R.color.background)))
+            contentDescription = getString(R.string.step_description)
             setSelection(modes.indexOf(adjustmentStepLabel).coerceAtLeast(0))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
             onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(
-                    parent: android.widget.AdapterView<*>,
-                    view: View?,
-                    position: Int,
-                    id: Long
-                ) {
+                override fun onItemSelected(parent: android.widget.AdapterView<*>, view: View?, position: Int, id: Long) {
+                    ViewCompat.setStateDescription(this@apply, captions[position])
                     if (adjustmentStepLabel == modes[position]) return
                     adjustmentStepLabel = modes[position]
                     applyAdjustmentStepMode(adjustmentStepLabel)
                 }
-
                 override fun onNothingSelected(parent: android.widget.AdapterView<*>) = Unit
             }
         }
@@ -767,14 +797,12 @@ class MainActivity : AppCompatActivity() {
     private fun controlCardsRow(): View {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            isBaselineAligned = false
+            isMotionEventSplittingEnabled = false
 
             apertureDialCard = controlCard(
-                title = "Aperture",
+                title = getString(R.string.aperture_label),
                 labels = activeDialPresetSet.apertureLabels,
                 initialIndex = apertureIndex,
                 onIndexChanged = {
@@ -783,9 +811,10 @@ class MainActivity : AppCompatActivity() {
                 }
             )
             addView(apertureDialCard)
-            addView(spaceHorizontal(8))
+            apertureDialCard.markEdge(Gravity.START)
+            addView(spaceHorizontal(1).apply { setBackgroundColor(color("#C8CBC4")) })
             shutterDialCard = controlCard(
-                title = "Shutter",
+                title = getString(R.string.shutter_label),
                 labels = activeDialPresetSet.shutterLabels,
                 initialIndex = shutterIndex,
                 onIndexChanged = {
@@ -794,37 +823,36 @@ class MainActivity : AppCompatActivity() {
                 }
             )
             addView(shutterDialCard)
-            addView(spaceHorizontal(8))
+            addView(spaceHorizontal(1).apply { setBackgroundColor(color("#C8CBC4")) })
             isoDialCard = controlCard(
-                title = "ISO",
+                title = getString(R.string.film_iso_label),
                 labels = activeDialPresetSet.isoLabels,
                 initialIndex = isoIndex,
-                onIndexChanged = {
-                    isoIndex = it
-                    onControlChanged()
-                }
+                onIndexChanged = ::onFilmIsoChanged
             )
             addView(isoDialCard)
+            isoDialCard.markEdge(Gravity.END)
         }
     }
 
+    private fun presetFor(mode: String) = when (mode) {
+        "1/2stop" -> halfStopPreset
+        "1/3stop" -> thirdStopPreset
+        else -> oneStopPreset
+    }
+
     private fun applyAdjustmentStepMode(mode: String) {
-        val nextPreset = when (mode) {
-            "1/2stop" -> halfStopPreset
-            "1/3stop" -> thirdStopPreset
-            else -> oneStopPreset
-        }
         val currentAperture = activeDialPresetSet.apertureValues.getOrNull(apertureIndex)
             ?: activeDialPresetSet.apertureValues.first()
         val currentShutter = activeDialPresetSet.shutterValues.getOrNull(shutterIndex)
             ?: activeDialPresetSet.shutterValues.first()
-        val currentIso = activeDialPresetSet.isoValues.getOrNull(isoIndex)
-            ?: activeDialPresetSet.isoValues.first()
+        val currentIso = activeDialPresetSet.isoValues[isoIndex]
+        val nextPreset = presetFor(mode).withFilmIso(currentIso)
 
         activeDialPresetSet = nextPreset
         apertureIndex = nearestIndexDouble(nextPreset.apertureValues, currentAperture)
         shutterIndex = nearestIndexDouble(nextPreset.shutterValues, currentShutter)
-        isoIndex = nearestIndexInt(nextPreset.isoValues, currentIso.toDouble())
+        isoIndex = nextPreset.isoValues.indexOf(currentIso)
 
         if (::apertureDialCard.isInitialized && ::shutterDialCard.isInitialized && ::isoDialCard.isInitialized) {
             apertureDialCard.updateItems(nextPreset.apertureLabels, apertureIndex)
@@ -839,8 +867,16 @@ class MainActivity : AppCompatActivity() {
         return values.indices.minByOrNull { abs(values[it] - target) } ?: 0
     }
 
-    private fun nearestIndexInt(values: List<Int>, target: Double): Int {
-        return values.indices.minByOrNull { abs(values[it] - target) } ?: 0
+    private fun onFilmIsoChanged(index: Int) {
+        val iso = activeDialPresetSet.isoValues[index]
+        val base = presetFor(adjustmentStepLabel)
+        isoIndex = base.isoValues.indexOf(iso)
+        if (activeDialPresetSet !== base) {
+            activeDialPresetSet = base
+            isoDialCard.updateItems(base.isoLabels, isoIndex)
+        }
+        previewPreferences.edit { putInt("film_iso", iso) }
+        onControlChanged()
     }
 
     private fun controlCard(
@@ -848,7 +884,7 @@ class MainActivity : AppCompatActivity() {
         labels: List<String>,
         initialIndex: Int,
         onIndexChanged: (Int) -> Unit,
-        valueTextSizeSp: Float = 22f
+        valueTextSizeSp: Float = if (narrowScreen) 24f else 29f
     ): DialValueCard {
         return DialValueCard(
             context = this,
@@ -868,26 +904,48 @@ class MainActivity : AppCompatActivity() {
         startupPending = false
         plainAutoPreview = false
         exposureNotice = null
-        previewPreferences.edit { putInt("film_iso", activeDialPresetSet.isoValues[isoIndex]) }
         applyRequestedCameraState()
         refreshExposureReadouts()
         updateAutoMeterButton()
     }
 
+    private fun clearMeter() {
+        simulationTintHandler.removeCallbacks(expireMeter)
+        liveMeter.reset()
+        analogMeter.setOffset(null)
+    }
+
+    private fun newMeterReading() {
+        simulationTintHandler.removeCallbacks(expireMeter)
+        simulationTintHandler.postDelayed(expireMeter, 1_500L)
+        refreshExposureReadouts()
+    }
+
+    private fun selectedCards() = MeteringCards(
+        activeDialPresetSet.apertureValues[apertureIndex],
+        activeDialPresetSet.shutterValues[shutterIndex],
+        activeDialPresetSet.isoValues[isoIndex]
+    )
+
     private fun refreshExposureReadouts() {
+        val offset = liveMeter.offset(selectedCards())
+        analogMeter.setOffset(offset)
         if (showDeveloperInfo) {
             val snapshot = buildExposureSnapshot()
-            liveEvValueText.text = "Physical EV100 ${formatEv(snapshot.physicalBrightnessEv100)}"
-            liveOffsetText.text = "Virtual EV100 ${formatEv(snapshot.virtualBrightnessEv100)} | Preview ${formatMultiplier(snapshot.virtualBrightnessEv100 - snapshot.physicalBrightnessEv100)}"
+            val physical = if (latestPhysicalAperture != null) formatEv(snapshot.physicalE) else "-"
+            liveEvValueText.text = getString(R.string.meter_diagnostic, offset?.let(::formatSignedEv) ?: "-")
+            val multiplier = if (latestPhysicalAperture != null && !plainAutoPreview && tintReady)
+                formatMultiplier(snapshot.residual) else "-"
+            liveOffsetText.text = getString(R.string.preview_diagnostic, multiplier)
             liveReadoutText.text = latestCaptureSummary
 
-            targetMetricValue.text = metricValue("Scene\n${formatEv(sceneEv100)}")
-            currentMetricValue.text = metricValue("Physical\n${formatEv(snapshot.physicalBrightnessEv100)}")
-            offsetMetricValue.text = metricValue("Virtual\n${formatEv(snapshot.virtualBrightnessEv100)}")
+            targetMetricValue.text = getString(R.string.scene_metric, liveMeter.scene?.let(::formatEv) ?: "-")
+            currentMetricValue.text = getString(R.string.sensor_metric, physical)
+            offsetMetricValue.text = getString(R.string.setting_metric, formatEv(snapshot.virtualE))
         }
     }
 
-    private fun startCameraProvider() {
+    private fun startCameraProvider(withAnalysis: Boolean = true) {
         if (!isResumedForCamera || !hasCameraPermission() || cameraLoading || activeCamera != null) return
         val generation = ++cameraGeneration
         cameraLoading = true
@@ -895,25 +953,24 @@ class MainActivity : AppCompatActivity() {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             if (generation != cameraGeneration || !isResumedForCamera) return@addListener
-            cameraLoading = false
-            try {
-                cameraProvider = future.get()
-                if (hasCameraPermission()) bindCamera(generation)
-            } catch (exception: Exception) {
-                clearExposureTimeout()
-                requestGate.stop()
-                suppressSimulationTint()
-                activeCamera = null
-                previewConfirmed = false
-                showExposureStatus("카메라 연결을 확인해주세요")
-                latestCaptureSummary = "Camera unavailable"
-                updateCameraStatus("Camera unavailable")
-                refreshExposureReadouts()
+            previewView.doOnLayout {
+                if (generation != cameraGeneration || !isResumedForCamera) return@doOnLayout
+                cameraLoading = false
+                try {
+                    cameraProvider = future.get()
+                    if (hasCameraPermission()) bindCamera(generation, withAnalysis)
+                } catch (exception: Exception) {
+                    stopCameraSession()
+                    showExposureStatus("카메라 연결을 확인해주세요")
+                    latestCaptureSummary = "Camera unavailable"
+                    updateCameraStatus("Camera unavailable")
+                    refreshExposureReadouts()
+                }
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun bindCamera(generation: Long) {
+    private fun bindCamera(generation: Long, withAnalysis: Boolean) {
         val provider = cameraProvider ?: return
         val selector = selectCameraSelector(provider)
 
@@ -951,27 +1008,82 @@ class MainActivity : AppCompatActivity() {
         val preview = previewBuilder.build()
         preview.setSurfaceProvider(previewView.surfaceProvider)
 
-        activeCamera = provider.bindToLifecycle(this, selector, preview)
+        // Share one viewport so the meter excludes sensor areas cropped out of the live view.
+        val viewPort = previewView.viewPort
+        activeCamera = if (withAnalysis && viewPort != null) {
+            val meter = ImageAnalysis.Builder()
+                .setTargetRotation(preview.targetRotation)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+            meter.setAnalyzer(meterExecutor, MeterAnalyzer { time, stops ->
+                simulationTintHandler.post {
+                    if (generation == cameraGeneration && isResumedForCamera && analysis === meter &&
+                        liveMeter.sample(time, stops)) newMeterReading()
+                }
+            })
+            val group = UseCaseGroup.Builder().setViewPort(viewPort)
+                .addUseCase(preview).addUseCase(meter).build()
+            analysis = meter
+            try {
+                provider.bindToLifecycle(this, selector, group)
+            } catch (_: IllegalArgumentException) {
+                // Some devices cannot stream Preview and YUV analysis together.
+                meter.clearAnalyzer()
+                analysis = null
+                provider.unbind(preview, meter)
+                provider.bindToLifecycle(this, selector, preview)
+            }
+        } else provider.bindToLifecycle(this, selector, preview)
         inspectCameraCapabilities(activeCamera)
         lastCaptureFrame = -1L
+        updateCameraStatus("Waiting for camera")
+        latestCaptureSummary = buildCameraMetadataSummary()
+        refreshExposureReadouts()
         activeCamera?.cameraInfo?.cameraState?.observe(this) { state ->
-            if (generation == cameraGeneration && isResumedForCamera && state.error != null) {
+            if (generation != cameraGeneration || !isResumedForCamera) return@observe
+            if (state.error?.code == CameraState.ERROR_STREAM_CONFIG && analysis != null) {
+                // Stream negotiation can also fail asynchronously after bindToLifecycle.
+                previewView.post {
+                    if (generation == cameraGeneration && isResumedForCamera && analysis != null) {
+                        stopCameraSession()
+                        startCameraProvider(withAnalysis = false)
+                    }
+                }
+            }
+            if (state.error != null || (cameraOpen && state.type != CameraState.Type.OPEN)) {
+                cameraOpen = false
                 if (oneShotMetering.restore()) exposureNotice = "재측광 중단 · 이전 설정 유지"
+                initialSelection = null
+                initialMeteringCards = null
                 previewConfirmed = false
+                latestPhysicalAperture = null
+                latestPhysicalShutterSeconds = null
+                latestPhysicalIso = null
+                lastAppliedCompensation = 0
                 clearExposureTimeout()
                 requestGate.stop()
                 suppressSimulationTint()
+                clearMeter()
                 showExposureStatus("카메라 연결을 확인해주세요")
+                latestCaptureSummary = "Camera metadata unavailable"
+                updateCameraStatus("Camera unavailable")
+                refreshExposureReadouts()
+            } else if (!cameraOpen && state.type == CameraState.Type.OPEN) {
+                cameraOpen = true
+                latestCaptureSummary = buildCameraMetadataSummary()
+                updateCameraStatus(buildCameraStatus())
+                lastCaptureFrame = -1L
+                resumeExposure()
             }
         }
+    }
+
+    private fun resumeExposure() {
         if (oneShotMetering.stage == OneShotMetering.Stage.RESTORING && previousPreview != null)
             restoreOneShotPreview(exposureNotice ?: "재측광 취소 · 이전 설정 유지")
         else if (startupPending) startInitialAutoExposure()
         else if (plainAutoPreview) fallbackToAutoPreview(exposureNotice ?: "자동 프리뷰")
         else applyRequestedCameraState()
-        updateCameraStatus(buildCameraStatus())
-        latestCaptureSummary = buildCameraMetadataSummary()
-        refreshExposureReadouts()
     }
 
     private fun selectCameraSelector(provider: ProcessCameraProvider): CameraSelector? {
@@ -1000,7 +1112,7 @@ class MainActivity : AppCompatActivity() {
         supportsManualSensor = capabilities.any { it == CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR }
         availableApertures = camera2Info.getCameraCharacteristic(
             CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES
-        ) ?: floatArrayOf()
+        )?.filter { it.isFinite() && it > 0f }?.toFloatArray() ?: floatArrayOf()
         exposureTimeRange = camera2Info.getCameraCharacteristic(
             CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE
         )
@@ -1020,7 +1132,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun canRequestMetering(): Boolean = isResumedForCamera && hasCameraPermission() &&
-        activeCamera != null && previewConfirmed && !startupPending && !oneShotMetering.busy &&
+        cameraOpen && activeCamera != null && previewConfirmed && !startupPending && !oneShotMetering.busy &&
         (requestGate.phase == ExposureRequestGate.Phase.MANUAL ||
             requestGate.phase == ExposureRequestGate.Phase.AUTO_PREVIEW)
 
@@ -1036,10 +1148,9 @@ class MainActivity : AppCompatActivity() {
     private fun requestOneShotMetering() {
         val options = lastRequestOptions ?: return
         val expected = expectedRequest ?: return
-        val cards = MeteringCards(activeDialPresetSet.apertureValues[apertureIndex],
-            activeDialPresetSet.shutterValues[shutterIndex], activeDialPresetSet.isoValues[isoIndex])
+        val cards = selectedCards()
         if (!oneShotMetering.begin(cards, canRequestMetering(), exposurePriority)) return
-        previousPreview = PreviewSnapshot(options, expected, requestGate.phase, plainAutoPreview)
+        previousPreview = PreviewSnapshot(options, expected, requestGate.phase, plainAutoPreview, previewShutterLimitReached)
         plainAutoPreview = false
         showExposureStatus("재측광 중…")
         val token = submitExposureRequest(autoExposureOptions(),
@@ -1069,6 +1180,7 @@ class MainActivity : AppCompatActivity() {
         }
         oneShotMetering.restore()
         plainAutoPreview = previous.plainAuto
+        previewShutterLimitReached = previous.shutterLimited
         exposureNotice = message
         showExposureStatus(if (message.contains("실패")) "재측광 실패 · 이전 프리뷰 복원 중…"
             else "재측광 취소 · 이전 프리뷰 복원 중…")
@@ -1134,6 +1246,10 @@ class MainActivity : AppCompatActivity() {
                         future.get()
                         // Completion identifies an applied repeating request, not display-frame sync.
                         requestGate.applied(token, lastCaptureFrame)
+                        if (phase == ExposureRequestGate.Phase.MANUAL ||
+                            phase == ExposureRequestGate.Phase.AUTO_PREVIEW) {
+                            scheduleExposureTimeout(token, 2_000L) { failed() }
+                        }
                     } catch (_: Exception) { failed() }
                 }
             }, ContextCompat.getMainExecutor(this))
@@ -1149,8 +1265,7 @@ class MainActivity : AppCompatActivity() {
         startupAeProbe.reset()
         initialSelection = null
         initialMeteringPriority = exposurePriority
-        initialMeteringCards = MeteringCards(activeDialPresetSet.apertureValues[apertureIndex],
-            activeDialPresetSet.shutterValues[shutterIndex], activeDialPresetSet.isoValues[isoIndex])
+        initialMeteringCards = selectedCards()
         showExposureStatus("노출 맞추는 중…")
         val token = submitExposureRequest(autoExposureOptions(),
             ExpectedExposureRequest(CaptureRequest.CONTROL_AE_MODE_ON, compensation = 0),
@@ -1192,6 +1307,7 @@ class MainActivity : AppCompatActivity() {
             PresetExposureRange.TOO_DARK -> "설정 범위 초과 · 너무 어두움"
             PresetExposureRange.WITHIN -> withinNotice
         }
+        refreshExposureReadouts()
     }
 
     private fun fallbackToAutoPreview(message: String) {
@@ -1209,13 +1325,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyRequestedCameraState(selection: ExposureSelection? = null) {
         val camera = activeCamera ?: return
-        if (!isResumedForCamera) return
+        if (!isResumedForCamera || !cameraOpen) return
         previewShutterLimitReached = false
         showExposureStatus("설정 적용 중…")
-
-        val targetSnapshot = buildExposureSnapshot(selection)
-        val currentPhysical = currentPhysicalState()
-        var residualEv = targetSnapshot.virtualBrightnessEv100 - targetSnapshot.physicalBrightnessEv100
 
         if (supportsManualSensor) {
             val shutterBounds = previewShutterBounds()
@@ -1230,8 +1342,13 @@ class MainActivity : AppCompatActivity() {
                 activeDialPresetSet.shutterValues[selection.index] else activeDialPresetSet.shutterValues[shutterIndex]
             val requestedIso = activeDialPresetSet.isoValues[isoIndex]
 
-            val physicalAperture = chooseApertureForDevice(requestedAperture)?.toDouble()
-                ?: currentPhysical.aperture
+            val apertureOption = chooseApertureForDevice(requestedAperture)
+            val physicalAperture = apertureOption?.toDouble() ?: latestPhysicalAperture
+            if (physicalAperture == null || sensitivityRange?.lower?.let { it <= 0 } == true) {
+                if (oneShotMetering.busy) restoreOneShotPreview("재측광 실패 · 센서 정보 확인 필요")
+                else fallbackToAutoPreview("센서 정보 확인 필요 · 자동 프리뷰")
+                return
+            }
             val physicalTarget = resolvePhysicalExposureTarget(
                 requestedAperture = requestedAperture,
                 requestedShutterSeconds = requestedShutterSeconds,
@@ -1240,13 +1357,6 @@ class MainActivity : AppCompatActivity() {
                 shutterBounds = shutterBounds
             )
             previewShutterLimitReached = physicalTarget.shutterLimitedForPreview
-            val physicalBrightnessAfterRequest = brightnessForPhysical(
-                physicalTarget.aperture,
-                physicalTarget.shutterSeconds,
-                physicalTarget.iso
-            )
-            residualEv = targetSnapshot.virtualBrightnessEv100 - physicalBrightnessAfterRequest
-
             val finalExposureNanos = shutterBounds.clampNanos(physicalTarget.shutterSeconds)
             val finalIso = physicalTarget.iso
 
@@ -1258,19 +1368,21 @@ class MainActivity : AppCompatActivity() {
                 .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, finalExposureNanos)
                 .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, finalIso)
 
-            chooseApertureForDevice(requestedAperture)?.let { chosenAperture ->
+            apertureOption?.let { chosenAperture ->
                 optionsBuilder.setCaptureRequestOption(CaptureRequest.LENS_APERTURE, chosenAperture)
             }
 
             submitExposureRequest(optionsBuilder.build(), ExpectedExposureRequest(
                 CaptureRequest.CONTROL_AE_MODE_OFF, finalExposureNanos, finalIso,
-                chooseApertureForDevice(requestedAperture)
+                apertureOption
             ), ExposureRequestGate.Phase.MANUAL)
             updateCameraStatus(buildCameraStatus())
         } else {
             val exposureState = camera.cameraInfo.exposureState
-            val step = exposureState.exposureCompensationStep.toFloat().takeIf { it > 0f } ?: 1f
-            val compensationIndex = (residualEv / step).roundToInt().coerceIn(
+            val compensationIndex = compensationIndex(
+                lastAppliedCompensation,
+                if (latestPhysicalAperture == null) 0.0 else buildExposureSnapshot(selection).residual,
+                exposureState.exposureCompensationStep.toDouble(),
                 exposureState.exposureCompensationRange.lower,
                 exposureState.exposureCompensationRange.upper
             )
@@ -1296,13 +1408,6 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun brightnessForPhysical(aperture: Double, shutterSeconds: Double, iso: Int): Double {
-        val settingEv100 = calculateSettingEv100(aperture, shutterSeconds)
-        val requiredEv100 = sceneEv100 + isoAdjustmentEv100(iso)
-        val offsetEv = settingEv100 - requiredEv100
-        return sceneEv100 - offsetEv
-    }
-
     private fun resolvePhysicalExposureTarget(
         requestedAperture: Double,
         requestedShutterSeconds: Double,
@@ -1310,7 +1415,7 @@ class MainActivity : AppCompatActivity() {
         physicalAperture: Double,
         shutterBounds: PreviewShutterBounds
     ): PhysicalExposureTarget {
-        val targetExposureFactor = exposureFactorForSetting(
+        val targetExposureFactor = settingE(
             requestedAperture,
             requestedShutterSeconds,
             requestedIso
@@ -1351,21 +1456,11 @@ class MainActivity : AppCompatActivity() {
         ).roundToInt().coerceIn(minimumIso, maximumIso)
 
         return PhysicalExposureTarget(
-            aperture = physicalAperture,
             shutterSeconds = shutterSeconds,
             iso = iso,
             shutterLimitedForPreview = shutterBounds.limits(requestedShutterSeconds) ||
-                shutterBounds.limits(shutterBeforePreviewLimit),
-            residualEv = targetExposureFactor - exposureFactorForSetting(
-                physicalAperture,
-                shutterSeconds,
-                iso
-            )
+                shutterBounds.limits(shutterBeforePreviewLimit)
         )
-    }
-
-    private fun exposureFactorForSetting(aperture: Double, shutterSeconds: Double, iso: Int): Double {
-        return calculateSettingEv100(aperture, shutterSeconds) - isoAdjustmentEv100(iso)
     }
 
     private fun requiredIsoForTargetExposure(
@@ -1420,12 +1515,21 @@ class MainActivity : AppCompatActivity() {
         val aperture = result.get(CaptureResult.LENS_APERTURE)
 
         val exposureSeconds = exposureTimeNanos?.toDouble()?.div(1_000_000_000.0)
-        latestCaptureSummary = buildCaptureSummary(result, exposureSeconds, sensitivity, aperture)
-        val reading = ExposureReading.from(aperture?.toDouble(), exposureTimeNanos, sensitivity)
+        if (showDeveloperInfo) latestCaptureSummary = buildCaptureSummary(result, exposureSeconds, sensitivity, aperture)
+        val reading = ExposureReading.from(aperture?.toDouble(), exposureTimeNanos, sensitivity,
+            result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST))
             ?: return
         latestPhysicalAperture = reading.aperture
         latestPhysicalShutterSeconds = reading.seconds
         latestPhysicalIso = reading.iso
+        lastAppliedCompensation = if (expected.aeMode == CaptureRequest.CONTROL_AE_MODE_ON)
+            result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION) ?: expected.compensation ?: 0
+        else 0
+        if (analysis != null) {
+            result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { timestamp ->
+                if (liveMeter.capture(timestamp, reading)) newMeterReading()
+            }
+        }
         if (requestGate.phase == ExposureRequestGate.Phase.STARTUP_AE) {
             startupAeProbe.observe(reading, result.get(CaptureResult.CONTROL_AE_STATE)?.let {
                 it == CaptureResult.CONTROL_AE_STATE_CONVERGED
@@ -1452,16 +1556,20 @@ class MainActivity : AppCompatActivity() {
             previousPreview = null
         }
         if (oneShotMetering.restored()) previousPreview = null
-        previewConfirmed = true
-        clearExposureTimeout()
-        showExposureStatus(exposureNotice ?: if (!supportsManualSensor) "자동 프리뷰 · 수동 제어 미지원" else null)
-        val snapshot = buildExposureSnapshot()
-        previewResidualEv = snapshot.virtualBrightnessEv100 - snapshot.physicalBrightnessEv100
-        refreshExposureReadouts()
+        if (!previewConfirmed) {
+            previewConfirmed = true
+            clearExposureTimeout()
+            showExposureStatus(exposureNotice ?: when {
+                analysis == null -> "다분할 측광을 지원하지 않는 프리뷰"
+                !supportsManualSensor -> "자동 프리뷰 · 수동 제어 미지원"
+                else -> null
+            })
+        }
         if (!plainAutoPreview) {
             tintReady = true
-            scheduleSimulationTint(previewResidualEv)
+            scheduleSimulationTint(buildExposureSnapshot().residual)
         }
+        if (showDeveloperInfo) refreshExposureReadouts()
     }
 
     private fun buildExposureSnapshot(selection: ExposureSelection? = null): ExposureSnapshot {
@@ -1472,19 +1580,9 @@ class MainActivity : AppCompatActivity() {
         val requestedIso = activeDialPresetSet.isoValues[isoIndex]
         val currentPhysical = currentPhysicalState()
 
-        val physicalSettingEv100 = calculateSettingEv100(currentPhysical.aperture, currentPhysical.shutterSeconds)
-        val physicalRequiredEv100 = sceneEv100 + isoAdjustmentEv100(currentPhysical.iso)
-        val physicalOffsetEv = physicalSettingEv100 - physicalRequiredEv100
-        val physicalBrightnessEv100 = sceneEv100 - physicalOffsetEv
-
-        val virtualSettingEv100 = calculateSettingEv100(requestedAperture, requestedShutterSeconds)
-        val virtualRequiredEv100 = sceneEv100 + isoAdjustmentEv100(requestedIso)
-        val virtualOffsetEv = virtualSettingEv100 - virtualRequiredEv100
-        val virtualBrightnessEv100 = sceneEv100 - virtualOffsetEv
-
         return ExposureSnapshot(
-            physicalBrightnessEv100 = physicalBrightnessEv100,
-            virtualBrightnessEv100 = virtualBrightnessEv100
+            physicalE = settingE(currentPhysical.aperture, currentPhysical.shutterSeconds, currentPhysical.iso),
+            virtualE = settingE(requestedAperture, requestedShutterSeconds, requestedIso)
         )
     }
 
@@ -1504,6 +1602,9 @@ class MainActivity : AppCompatActivity() {
         }
         if (sensitivity != null) {
             parts += "ISO $sensitivity"
+            result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)?.takeIf { it != 100 }?.let {
+                parts += "YUV boost $it%"
+            }
         }
 
         val afState = result.get(CaptureResult.CONTROL_AF_STATE)
@@ -1613,46 +1714,39 @@ class MainActivity : AppCompatActivity() {
 
     private fun log2(value: Double): Double = ln(value) / ln(2.0)
 
-    private fun formatEv(value: Double): String = String.format("%.1f", value)
+    private fun formatEv(value: Double): String = String.format(Locale.ROOT, "%.1f", value)
 
     private fun formatSignedEv(value: Double): String {
         return if (value >= 0) "+${formatEv(value)}" else formatEv(value)
     }
 
-    private fun exposureStateText(offset: Double): String {
-        val rounded = abs(offset)
-        return when {
-            rounded < 0.05 -> "On target"
-            offset > 0 -> "Under by ${formatEv(rounded)} EV"
-            else -> "Over by ${formatEv(rounded)} EV"
-        }
-    }
-
     private fun formatExposureTime(seconds: Double): String {
         return if (seconds >= 1.0) {
-            "${String.format("%.0f", seconds)}s"
+            "${String.format(Locale.ROOT, "%.0f", seconds)}s"
         } else {
             val denominator = (1.0 / seconds).roundToInt().coerceAtLeast(1)
             "1/${denominator}s"
         }
     }
 
-    private fun formatAperture(value: Double): String = String.format("%.1f", value)
-
-    private fun metricValue(value: String): String = value
+    private fun formatAperture(value: Double): String = formatEv(value)
 
     private fun formatMultiplier(deltaEv: Double): String {
         return if (abs(deltaEv) < 0.05) {
             "x1.0"
+        } else if (deltaEv < -1.0) {
+            "x1/${formatEv(2.0.pow(-deltaEv))}"
         } else {
             "x${formatEv(2.0.pow(deltaEv))}"
         }
     }
 
     private data class ExposureSnapshot(
-        val physicalBrightnessEv100: Double,
-        val virtualBrightnessEv100: Double
-    )
+        val physicalE: Double,
+        val virtualE: Double
+    ) {
+        val residual get() = physicalE - virtualE
+    }
 
     private data class PhysicalState(
         val aperture: Double,
@@ -1661,26 +1755,42 @@ class MainActivity : AppCompatActivity() {
     )
 
     private data class PhysicalExposureTarget(
-        val aperture: Double,
         val shutterSeconds: Double,
         val iso: Int,
-        val shutterLimitedForPreview: Boolean,
-        val residualEv: Double
+        val shutterLimitedForPreview: Boolean
     )
 
-    private fun sectionHeader(title: String, subtitle: String): View {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(label(title, 16f, "#F5F1E8", bold = true))
-            addView(space(4))
-            addView(label(subtitle, 12f, "#AEB6C3"))
+    private fun metric(): TextView {
+        return label("", 12f, "#F5F3ED", bold = true).apply {
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
     }
 
-    private fun metric(title: String, value: String): TextView {
-        return label("$title\n$value", 16f, "#F5F1E8", bold = true).apply {
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    private fun sp(value: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_SP, value.toFloat(), resources.displayMetrics
+    ).roundToInt()
+
+    private fun TextView.fitSingleLine(maxSp: Int) {
+        maxLines = 1
+        ellipsize = null
+        setHorizontallyScrolling(false)
+        includeFontPadding = false
+        letterSpacing = 0f
+        setAutoSizeTextTypeUniformWithConfiguration(dp(10), max(dp(10) + 1, sp(maxSp)),
+            1, TypedValue.COMPLEX_UNIT_PX)
+    }
+
+    private fun TextView.centerIconLabel(maxSp: Int) {
+        gravity = Gravity.CENTER
+        fitSingleLine(maxSp)
+        setPadding(0, 0, 0, 0)
+        // Compound drawables normally stick to the edge of a weighted button.
+        val preferred = Paint(paint).apply { textSize = sp(maxSp).toFloat() }
+        addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val icons = compoundPaddingLeft + compoundPaddingRight - paddingLeft - paddingRight
+            val inset = ((width - icons - preferred.measureText(text.toString())) / 2).toInt().coerceAtLeast(0)
+            if (paddingLeft != inset) setPadding(inset, 0, inset, 0)
         }
     }
 
@@ -1695,11 +1805,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun TextView.centered(): TextView {
-        gravity = Gravity.CENTER
-        return this
-    }
-
     private fun space(height: Int): View {
         return View(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(height))
@@ -1712,9 +1817,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun roundedSurface(fill: Int, radius: Int = 4) =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(radius).toFloat()
+        }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun color(hex: String): Int = Color.parseColor(hex)
+    private fun color(hex: String): Int = hex.toColorInt()
 
     private fun hasCameraPermission(): Boolean {
         return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -1723,7 +1834,7 @@ class MainActivity : AppCompatActivity() {
     inner class DialValueCard(
         context: Context,
         private val title: String,
-        private val labels: List<String>,
+        labels: List<String>,
         initialIndex: Int,
         private val onIndexChanged: (Int) -> Unit,
         private val valueTextSizeSp: Float
@@ -1731,301 +1842,227 @@ class MainActivity : AppCompatActivity() {
         private val swipeThreshold = dp(28).toFloat()
         private var selectedIndex = initialIndex
         private var currentLabels = labels
-        private var lastSwipeDirection = 1
         private var downX = 0f
         private var downY = 0f
-        private var activeTouch = false
+        private var pointerId = MotionEvent.INVALID_POINTER_ID
         private var transitionAnimator: AnimatorSet? = null
-        private lateinit var dialArtworkView: DialArtworkView
-        private lateinit var currentValueText: TextView
-        private lateinit var incomingValueText: TextView
+        private val valueFrame = FrameLayout(context)
+        private val previousValueText = siblingLabel()
+        private val nextValueText = siblingLabel()
+        private val currentValueText: TextView
+        private val incomingValueText: TextView
 
         init {
             orientation = VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            setBackgroundColor(color("#202530"))
             layoutParams = LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-            isClickable = true
             isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = title
+            addView(label(title, 14f, "#262A29", bold = true).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                fitSingleLine(if (narrowScreen) 13 else 14)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(if (shortScreen) 24 else 28)))
+            addView(previousValueText, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-            addView(label(title, 14f, "#AEB6C3").centered())
-            addView(space(8))
-
-            val dialFrame = FrameLayout(context).apply {
-                layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-                clipChildren = true
-                clipToPadding = true
-            }
-            dialArtworkView = DialArtworkView(context)
-            dialFrame.addView(dialArtworkView)
-
-            currentValueText = label(currentLabels[selectedIndex], valueTextSizeSp, "#F5F1E8", bold = true).apply {
+            valueFrame.setBackgroundColor(getColor(R.color.surface_alt))
+            valueFrame.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            fun valueLabel(text: String) = TextView(context).apply {
+                this.text = text
+                typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                textSize = valueTextSizeSp
+                setTextColor(getColor(R.color.text_primary))
                 gravity = Gravity.CENTER
-                maxLines = 1
+                includeFontPadding = false
                 setSingleLine(true)
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.CENTER
-                )
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
             }
-            incomingValueText = label("", valueTextSizeSp, "#F5F1E8", bold = true).apply {
-                gravity = Gravity.CENTER
-                maxLines = 1
-                setSingleLine(true)
-                alpha = 0f
-                visibility = View.INVISIBLE
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.CENTER
-                )
-            }
-            dialFrame.addView(currentValueText)
-            dialFrame.addView(incomingValueText)
+            currentValueText = valueLabel(currentLabels[selectedIndex])
+            incomingValueText = valueLabel("").apply { visibility = View.INVISIBLE }
+            valueFrame.addView(currentValueText)
+            valueFrame.addView(incomingValueText)
+            addView(valueFrame, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(if (shortScreen) 42 else 46)))
+            addView(nextValueText, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            updateLabels()
+        }
 
-            addView(dialFrame)
-            addView(space(6))
-            addView(label("Swipe up/down", 12f, "#7F8997").centered())
+        fun markEdge(side: Int) {
+            val marker = View(context).apply { setBackgroundColor(getColor(R.color.accent)) }
+            valueFrame.addView(marker, FrameLayout.LayoutParams(dp(3), ViewGroup.LayoutParams.MATCH_PARENT, side))
+        }
 
-            setOnTouchListener { v, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v.parentDisallowInterceptTouchEvent(true)
-                        downX = event.x
-                        downY = event.y
-                        activeTouch = true
-                        true
+        private fun siblingLabel() = label("", 16f, "#6C716E").apply {
+            typeface = Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            fitSingleLine(16)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    parent.requestDisallowInterceptTouchEvent(true)
+                    pointerId = event.getPointerId(0)
+                    downX = event.x
+                    downY = event.y
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP,
+                MotionEvent.ACTION_CANCEL -> endSwipe()
+                MotionEvent.ACTION_UP -> {
+                    val single = event.pointerCount == 1 && event.getPointerId(0) == pointerId
+                    endSwipe()
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    if (single && abs(dy) > swipeThreshold && abs(dy) > abs(dx)) {
+                        val direction = if (dy < 0f) 1 else -1
+                        updateIndex(selectedIndex + direction, direction)
                     }
-
-                    MotionEvent.ACTION_UP -> {
-                        val dx = event.x - downX
-                        val dy = event.y - downY
-                        v.parentDisallowInterceptTouchEvent(false)
-                        if (activeTouch && abs(dy) > swipeThreshold && abs(dy) > abs(dx)) {
-                            lastSwipeDirection = if (dy < 0f) 1 else -1
-                            updateIndex(selectedIndex + lastSwipeDirection, lastSwipeDirection)
-                        }
-                        activeTouch = false
-                        true
-                    }
-
-                    MotionEvent.ACTION_CANCEL -> {
-                        v.parentDisallowInterceptTouchEvent(false)
-                        activeTouch = false
-                        true
-                    }
-
-                    else -> true
                 }
             }
+            return true
+        }
+
+        private fun endSwipe() {
+            if (pointerId == MotionEvent.INVALID_POINTER_ID) return
+            pointerId = MotionEvent.INVALID_POINTER_ID
+            parent?.requestDisallowInterceptTouchEvent(false)
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            // Fit the widest real preset in the smallest column, including both edge insets.
+            val rowWidth = (parent as ViewGroup).width
+            val available = (min(w, (rowWidth - 2 * dp(1)) / 3) - dp(10)).coerceAtLeast(1)
+            val allLabels = listOf(oneStopPreset, halfStopPreset, thirdStopPreset).flatMap {
+                it.apertureLabels + it.shutterLabels + it.isoLabels
+            }
+            val measure = Paint(currentValueText.paint)
+            var upper = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,
+                valueTextSizeSp, resources.displayMetrics).roundToInt()
+            var lower = 1
+            while (lower < upper) {
+                val size = (lower + upper + 1) / 2
+                measure.textSize = size.toFloat()
+                val fits = measure.descent() - measure.ascent() <= valueFrame.measuredHeight - dp(2) &&
+                    allLabels.all { measure.measureText(it) <= available }
+                if (fits) lower = size else upper = size - 1
+            }
+            currentValueText.setTextSize(TypedValue.COMPLEX_UNIT_PX, lower.toFloat())
+            incomingValueText.setTextSize(TypedValue.COMPLEX_UNIT_PX, lower.toFloat())
+        }
+
+        private fun updateLabels() {
+            previousValueText.text = currentLabels.getOrNull(selectedIndex - 1).orEmpty()
+            nextValueText.text = currentLabels.getOrNull(selectedIndex + 1).orEmpty()
+            ViewCompat.setStateDescription(this, currentLabels[selectedIndex])
+        }
+
+        override fun onInitializeAccessibilityNodeInfo(info: android.view.accessibility.AccessibilityNodeInfo) {
+            super.onInitializeAccessibilityNodeInfo(info)
+            info.className = "android.widget.SeekBar"
+            info.isClickable = false
+            info.removeAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
+            info.isScrollable = true
+            info.rangeInfo = android.view.accessibility.AccessibilityNodeInfo.RangeInfo.obtain(
+                android.view.accessibility.AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_INT,
+                0f, currentLabels.lastIndex.toFloat(), selectedIndex.toFloat())
+            if (selectedIndex < currentLabels.lastIndex)
+                info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+            if (selectedIndex > 0)
+                info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+        }
+
+        override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+            val direction = when (action) {
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> 1
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> -1
+                else -> return super.performAccessibilityAction(action, arguments)
+            }
+            val next = (selectedIndex + direction).coerceIn(0, currentLabels.lastIndex)
+            if (next == selectedIndex) return false
+            updateIndex(next, direction)
+            return true
+        }
+
+        override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+            val direction = when (keyCode) {
+                android.view.KeyEvent.KEYCODE_DPAD_UP -> 1
+                android.view.KeyEvent.KEYCODE_DPAD_DOWN -> -1
+                else -> return super.onKeyDown(keyCode, event)
+            }
+            if (selectedIndex + direction !in currentLabels.indices) return super.onKeyDown(keyCode, event)
+            updateIndex(selectedIndex + direction, direction)
+            return true
         }
 
         private fun updateIndex(newIndex: Int, direction: Int) {
             val clamped = newIndex.coerceIn(0, currentLabels.lastIndex)
             if (clamped == selectedIndex) return
+            endSwipe()
+            cancelValueTransition()
+            val previous = currentLabels[selectedIndex]
             selectedIndex = clamped
-            animateValueChange(currentLabels[selectedIndex], direction)
+            // The ISO callback may synchronously replace the list and reindex the selection.
             onIndexChanged(selectedIndex)
+            updateLabels()
+            if (!isAttachedToWindow) {
+                currentValueText.text = currentLabels[selectedIndex]
+                return
+            }
+            currentValueText.text = previous
+            animateValueChange(currentLabels[selectedIndex], direction)
         }
 
         fun updateItems(newLabels: List<String>, selectedIndex: Int) {
-            transitionAnimator?.cancel()
-            transitionAnimator = null
+            // An AUTO result or preset change between DOWN and UP invalidates this gesture.
+            endSwipe()
+            cancelValueTransition()
             currentLabels = newLabels
             this.selectedIndex = selectedIndex.coerceIn(0, newLabels.lastIndex)
             currentValueText.text = currentLabels[this.selectedIndex]
+            updateLabels()
+        }
+
+        private fun cancelValueTransition() {
+            transitionAnimator?.removeAllListeners()
+            transitionAnimator?.cancel()
+            transitionAnimator = null
+            currentValueText.text = currentLabels[selectedIndex]
             currentValueText.translationY = 0f
             currentValueText.alpha = 1f
-            incomingValueText.text = ""
+            incomingValueText.visibility = View.INVISIBLE
             incomingValueText.translationY = 0f
             incomingValueText.alpha = 0f
-            incomingValueText.visibility = View.INVISIBLE
+        }
+
+        override fun onDetachedFromWindow() {
+            endSwipe()
+            cancelValueTransition()
+            super.onDetachedFromWindow()
         }
 
         private fun animateValueChange(nextLabel: String, direction: Int) {
-            val travel = max(dp(28).toFloat(), height * 0.24f)
-            transitionAnimator?.cancel()
-            incomingValueText.animate().cancel()
-            currentValueText.animate().cancel()
-
-            currentValueText.visibility = View.VISIBLE
+            val travel = dp(12).toFloat()
             incomingValueText.text = nextLabel
             incomingValueText.visibility = View.VISIBLE
-
-            currentValueText.translationY = 0f
-            currentValueText.alpha = 1f
             incomingValueText.translationY = if (direction > 0) travel else -travel
             incomingValueText.alpha = 0f
-
             val outgoingTarget = if (direction > 0) -travel else travel
             transitionAnimator = AnimatorSet().apply {
                 playTogether(
                     ObjectAnimator.ofFloat(currentValueText, View.TRANSLATION_Y, 0f, outgoingTarget),
                     ObjectAnimator.ofFloat(currentValueText, View.ALPHA, 1f, 0f),
                     ObjectAnimator.ofFloat(incomingValueText, View.TRANSLATION_Y, incomingValueText.translationY, 0f),
-                    ObjectAnimator.ofFloat(incomingValueText, View.ALPHA, 0f, 1f)
-                )
-                duration = 180L
+                    ObjectAnimator.ofFloat(incomingValueText, View.ALPHA, 0f, 1f))
+                duration = 140L
                 interpolator = DecelerateInterpolator()
                 addListener(object : AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: Animator) {
-                        currentValueText.text = nextLabel
-                        currentValueText.translationY = 0f
-                        currentValueText.alpha = 1f
-                        incomingValueText.visibility = View.INVISIBLE
-                        incomingValueText.translationY = 0f
-                        incomingValueText.alpha = 0f
-                    }
-
-                    override fun onAnimationCancel(animation: Animator) {
-                        currentValueText.text = nextLabel
-                        currentValueText.translationY = 0f
-                        currentValueText.alpha = 1f
-                        incomingValueText.visibility = View.INVISIBLE
-                        incomingValueText.translationY = 0f
-                        incomingValueText.alpha = 0f
-                    }
+                    override fun onAnimationEnd(animation: Animator) { cancelValueTransition() }
                 })
-                start()
             }
-        }
-
-        private fun View.parentDisallowInterceptTouchEvent(disallow: Boolean) {
-            parent?.requestDisallowInterceptTouchEvent(disallow)
+            transitionAnimator?.start()
         }
     }
 
-    inner class DialArtworkView(context: Context) : View(context) {
-        private val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val toothPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val groovePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val frameRect = RectF()
-
-        init {
-            backgroundPaint.style = Paint.Style.FILL
-            highlightPaint.style = Paint.Style.FILL
-            shadowPaint.style = Paint.Style.FILL
-            toothPaint.style = Paint.Style.FILL
-            groovePaint.style = Paint.Style.STROKE
-            groovePaint.strokeWidth = dp(1).toFloat()
-            groovePaint.color = color("#7F8997")
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val width = width.toFloat()
-            val height = height.toFloat()
-            val radius = dp(18).toFloat()
-
-            backgroundPaint.shader = LinearGradient(
-                0f,
-                0f,
-                width,
-                height,
-                intArrayOf(color("#111318"), color("#252B35"), color("#3A414E")),
-                floatArrayOf(0f, 0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            frameRect.set(
-                dp(8).toFloat(),
-                dp(8).toFloat(),
-                width - dp(8).toFloat(),
-                height - dp(8).toFloat()
-            )
-            canvas.drawRoundRect(frameRect, radius, radius, backgroundPaint)
-
-            highlightPaint.color = color("#4E5665")
-            canvas.drawRoundRect(
-                RectF(
-                    frameRect.left + dp(10),
-                    frameRect.top + dp(12),
-                    frameRect.right - dp(10),
-                    frameRect.top + dp(34).toFloat()
-                ),
-                radius,
-                radius,
-                highlightPaint
-            )
-
-            shadowPaint.color = color("#0B0D10")
-            canvas.drawRoundRect(
-                RectF(
-                    frameRect.left + dp(10),
-                    frameRect.bottom - dp(34).toFloat(),
-                    frameRect.right - dp(10),
-                    frameRect.bottom - dp(12).toFloat()
-                ),
-                radius,
-                radius,
-                shadowPaint
-            )
-
-            val centerY = height / 2f
-            val centerBand = RectF(
-                frameRect.left + dp(10),
-                centerY - dp(34),
-                frameRect.right - dp(10),
-                centerY + dp(34)
-            )
-            backgroundPaint.shader = LinearGradient(
-                0f,
-                centerBand.top,
-                0f,
-                centerBand.bottom,
-                intArrayOf(color("#1A1E25"), color("#2F3540"), color("#1A1E25")),
-                floatArrayOf(0f, 0.5f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawRoundRect(centerBand, dp(16).toFloat(), dp(16).toFloat(), backgroundPaint)
-
-            val grooveTop = centerBand.top + dp(8)
-            val grooveBottom = centerBand.bottom - dp(8)
-            var y = grooveTop
-            while (y < grooveBottom) {
-                canvas.drawLine(
-                    frameRect.left + dp(16).toFloat(),
-                    y,
-                    frameRect.right - dp(16).toFloat(),
-                    y,
-                    groovePaint
-                )
-                y += dp(8).toFloat()
-            }
-
-            toothPaint.color = color("#D6A84F")
-            val toothWidth = dp(6).toFloat()
-            val toothHeight = dp(3).toFloat()
-            val toothGap = dp(7).toFloat()
-            var toothY = frameRect.top + dp(18).toFloat()
-            while (toothY < frameRect.bottom - dp(18)) {
-                canvas.drawRoundRect(
-                    RectF(
-                        frameRect.left + dp(4).toFloat(),
-                        toothY,
-                        frameRect.left + dp(4).toFloat() + toothWidth,
-                        toothY + toothHeight
-                    ),
-                    2f,
-                    2f,
-                    toothPaint
-                )
-                canvas.drawRoundRect(
-                    RectF(
-                        frameRect.right - dp(4).toFloat() - toothWidth,
-                        toothY,
-                        frameRect.right - dp(4).toFloat(),
-                        toothY + toothHeight
-                    ),
-                    2f,
-                    2f,
-                    toothPaint
-                )
-                toothY += toothGap
-            }
-        }
-    }
 }

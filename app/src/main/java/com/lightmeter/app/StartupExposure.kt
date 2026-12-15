@@ -2,13 +2,16 @@ package com.lightmeter.app
 
 import kotlin.math.abs
 import kotlin.math.ln
+import kotlin.math.roundToInt
 
 internal data class ExposureReading(val aperture: Double, val seconds: Double, val iso: Int) {
     companion object {
-        fun from(aperture: Double?, nanos: Long?, iso: Int?): ExposureReading? {
+        fun from(aperture: Double?, nanos: Long?, iso: Int?, postRawBoost: Int? = null): ExposureReading? {
             if (aperture == null || !aperture.isFinite() || aperture <= 0.0 ||
                 nanos == null || nanos <= 0L || iso == null || iso <= 0) return null
-            return ExposureReading(aperture, nanos / 1_000_000_000.0, iso)
+            val effectiveIso = iso * ((postRawBoost ?: 100) / 100.0)
+            if (effectiveIso < 1.0 || effectiveIso > Int.MAX_VALUE) return null
+            return ExposureReading(aperture, nanos / 1_000_000_000.0, effectiveIso.roundToInt())
         }
     }
 }
@@ -162,6 +165,10 @@ internal object StartupExposure {
         }
         return ExposureSelection(index, range)
     }
+
+    // An off-grid film speed is a temporary stop until the user moves the ISO dial.
+    fun withFilmIso(values: List<Int>, filmIso: Int): List<Int> =
+        if (filmIso in values) values else (values + filmIso).sorted()
 
     // Restore the exact film ISO, including values absent from the 1-stop preset.
     fun restoreFilmIso(saved: Int?, presets: List<List<Int>>): Pair<Int, Int> {
