@@ -41,6 +41,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.AppCompatImageButton
 import androidx.appcompat.widget.AppCompatButton
+import androidx.appcompat.widget.AppCompatCheckBox
 import androidx.appcompat.widget.AppCompatRadioButton
 import android.widget.RadioGroup
 import androidx.camera.camera2.interop.Camera2CameraControl
@@ -78,6 +79,9 @@ import kotlin.math.roundToInt
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : AppCompatActivity() {
     private val liveMeter = LiveMeter()
+    @Volatile private var meterTarget = MeterTarget()
+    private lateinit var spotOverlay: SpotOverlay
+    private lateinit var multiButton: AppCompatButton
     private val meterExecutor = Executors.newSingleThreadExecutor()
     private var analysis: ImageAnalysis? = null
     private var lastAppliedCompensation = 0
@@ -280,6 +284,12 @@ class MainActivity : AppCompatActivity() {
         }.getOrDefault(false)
         restoreFilmSettings(savedInstanceState)
         setContentView(createContentView())
+        spotOverlay.spotSize = SpotSize.restore(savedInstanceState?.getString("spot_size") ?: runCatching {
+            previewPreferences.getString("spot_size", null)
+        }.getOrNull())
+        savedInstanceState?.getDoubleArray("spot_center")?.let { center ->
+            spotOverlay.doOnLayout { spotOverlay.selectAt(center[0], center[1]) }
+        }
         refreshExposureReadouts()
         if (savedInstanceState?.getBoolean("settings_open") == true) showSettingsDialog()
 
@@ -315,6 +325,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("spot_size", spotOverlay.spotSize.name)
+        meterTarget.spot?.let { outState.putDoubleArray("spot_center", doubleArrayOf(it.x, it.y)) }
         outState.putBoolean("black_and_white", isBlackAndWhitePreview)
         outState.putInt("film_iso", activeDialPresetSet.isoValues[isoIndex])
         outState.putBoolean("show_developer_info", showDeveloperInfo)
@@ -366,6 +378,7 @@ class MainActivity : AppCompatActivity() {
         cameraOpen = false
         analysis?.clearAnalyzer()
         analysis = null
+        spotOverlay.isEnabled = false
         clearMeter()
         lastAppliedCompensation = 0
         initialSelection = null
@@ -453,14 +466,30 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSettingsDialog() {
         if (settingsDialog?.isShowing == true) return
-        settingsDialog = AlertDialog.Builder(this, R.style.SettingsDialogTheme)
+        val builder = AlertDialog.Builder(this, R.style.SettingsDialogTheme)
+        val options = LinearLayout(builder.context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(16), dp(24), 0)
+            addView(label(getString(R.string.spot_size_title), 14f, "#484D4A", bold = true))
+            addView(spotSizeOptions(context))
+            addView(View(context).apply { setBackgroundColor(getColor(R.color.surface)) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                    setMargins(0, dp(6), 0, dp(6))
+                })
+            addView(AppCompatCheckBox(context).apply {
+                setText(R.string.show_developer_info)
+                minHeight = dp(48)
+                isChecked = showDeveloperInfo
+                setOnCheckedChangeListener { _, checked ->
+                    showDeveloperInfo = checked
+                    previewPreferences.edit { putBoolean("show_developer_info", checked) }
+                    updateDeveloperInfoVisibility()
+                }
+            })
+        }
+        settingsDialog = builder
             .setTitle(R.string.settings_title)
-            .setMultiChoiceItems(arrayOf(getString(R.string.show_developer_info)),
-                booleanArrayOf(showDeveloperInfo)) { _, _, checked ->
-                showDeveloperInfo = checked
-                previewPreferences.edit { putBoolean("show_developer_info", checked) }
-                updateDeveloperInfoVisibility()
-            }
+            .setView(android.widget.ScrollView(builder.context).apply { addView(options) })
             .setPositiveButton(R.string.settings_close, null)
             .create().also { dialog ->
                 dialog.setOnDismissListener {
@@ -469,6 +498,28 @@ class MainActivity : AppCompatActivity() {
                 }
                 dialog.show()
             }
+    }
+
+    private fun spotSizeOptions(context: Context) = RadioGroup(context).apply {
+        orientation = RadioGroup.VERTICAL
+        for (size in SpotSize.entries) {
+            addView(AppCompatRadioButton(context).apply {
+                id = View.generateViewId()
+                tag = size
+                minHeight = dp(48)
+                setText(when (size) {
+                    SpotSize.SMALL -> R.string.spot_size_small
+                    SpotSize.MEDIUM -> R.string.spot_size_medium
+                    SpotSize.LARGE -> R.string.spot_size_large
+                })
+                isChecked = size == spotOverlay.spotSize
+            }, RadioGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        setOnCheckedChangeListener { group, id ->
+            val size = group.findViewById<View>(id)?.tag as? SpotSize ?: return@setOnCheckedChangeListener
+            spotOverlay.spotSize = size
+            previewPreferences.edit { putString("spot_size", size.name) }
+        }
     }
 
     private fun updateDeveloperInfoVisibility() {
@@ -500,15 +551,20 @@ class MainActivity : AppCompatActivity() {
             }
             previewFrame.addView(previewView)
             previewFrame.addView(simulationTintView)
-
-            // Only the overlay shares space with the status; the video keeps its full bounds.
-            previewFrame.addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            spotOverlay = SpotOverlay(context).apply {
+                isEnabled = false
+                onSpot = ::selectMeterTarget
                 developerOverlay = liveOverlay().apply {
                     visibility = if (showDeveloperInfo) View.VISIBLE else View.GONE
                 }
-                addView(developerOverlay, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                addView(developerOverlay)
+            }
+            previewFrame.addView(spotOverlay)
+
+            // Only diagnostics reserve space for the footer, never the camera crop.
+            val footer = LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                isBaselineAligned = false
                 exposureStatusText = label("", 13f, "#FFFFFF").apply {
                     background = roundedSurface(color("#ED111518"))
                     gravity = Gravity.CENTER
@@ -517,17 +573,51 @@ class MainActivity : AppCompatActivity() {
                     accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
                     visibility = View.GONE
                 }
-                addView(exposureStatusText, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    setMargins(dp(6), dp(4), dp(6), dp(if (shortScreen) 4 else 12))
+                addView(FrameLayout(context).apply {
+                    addView(exposureStatusText, FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+                    ).apply {
+                        setMargins(dp(6), dp(4), dp(6), dp(if (shortScreen) 4 else 12))
+                    })
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                multiButton = multiMeterButton()
+                addView(multiButton, LinearLayout.LayoutParams(dp(78), dp(48)).apply {
+                    marginEnd = dp(8)
+                    topMargin = dp(8)
+                    bottomMargin = dp(8)
                 })
-            })
+                addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+                    val params = developerOverlay.layoutParams as FrameLayout.LayoutParams
+                    if (params.bottomMargin != bottom - top) {
+                        params.bottomMargin = bottom - top
+                        developerOverlay.layoutParams = params
+                    }
+                }
+            }
+            previewFrame.addView(footer, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+
             addView(previewFrame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             analogMeter = AnalogMeterView(context)
             addView(analogMeter, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(if (shortScreen) 59 else 67)))
         }
+    }
+
+    private fun multiMeterButton() = AppCompatButton(this).apply {
+        setText(R.string.multi_label)
+        contentDescription = getString(R.string.multi_action)
+        typeface = Typeface.DEFAULT_BOLD
+        stateListAnimator = null
+        setTextColor(Color.WHITE)
+        setPadding(dp(6), 0, dp(6), 0)
+        fitSingleLine(14)
+        background = RippleDrawable(ColorStateList.valueOf(0x44FFFFFF),
+            roundedSurface(color("#CC151819")).apply {
+                setStroke(dp(1), color("#99FFFFFF"))
+            }, null)
+        visibility = View.GONE
+        setOnClickListener { selectMeterTarget(null) }
     }
 
     private fun evStrip(): View {
@@ -909,6 +999,19 @@ class MainActivity : AppCompatActivity() {
         updateAutoMeterButton()
     }
 
+    private fun selectMeterTarget(spot: SpotRegion?) {
+        if (meterTarget.spot == spot) return
+        meterTarget = MeterTarget(spot)
+        spotOverlay.spot = spot
+        multiButton.visibility = if (spot == null) View.GONE else View.VISIBLE
+        clearMeter()
+        refreshExposureReadouts()
+        if (oneShotMetering.stage == OneShotMetering.Stage.MEASURING ||
+            oneShotMetering.stage == OneShotMetering.Stage.APPLYING) {
+            restoreOneShotPreview("측광 영역 변경 · 이전 설정 유지")
+        }
+    }
+
     private fun clearMeter() {
         simulationTintHandler.removeCallbacks(expireMeter)
         liveMeter.reset()
@@ -919,6 +1022,10 @@ class MainActivity : AppCompatActivity() {
         simulationTintHandler.removeCallbacks(expireMeter)
         simulationTintHandler.postDelayed(expireMeter, 1_500L)
         refreshExposureReadouts()
+        val scene = liveMeter.autoScene ?: return
+        if (requestGate.phase != ExposureRequestGate.Phase.REQUESTED_AE) return
+        oneShotMetering.observeScene(scene, meteringCandidates(oneShotMetering.priority))
+            ?.let { applyRequestedCameraState(it) }
     }
 
     private fun selectedCards() = MeteringCards(
@@ -933,7 +1040,8 @@ class MainActivity : AppCompatActivity() {
         if (showDeveloperInfo) {
             val snapshot = buildExposureSnapshot()
             val physical = if (latestPhysicalAperture != null) formatEv(snapshot.physicalE) else "-"
-            liveEvValueText.text = getString(R.string.meter_diagnostic, offset?.let(::formatSignedEv) ?: "-")
+            val diagnostic = if (meterTarget.spot == null) R.string.meter_diagnostic else R.string.spot_diagnostic
+            liveEvValueText.text = getString(diagnostic, offset?.let(::formatSignedEv) ?: "-")
             val multiplier = if (latestPhysicalAperture != null && !plainAutoPreview && tintReady)
                 formatMultiplier(snapshot.residual) else "-"
             liveOffsetText.text = getString(R.string.preview_diagnostic, multiplier)
@@ -1015,9 +1123,11 @@ class MainActivity : AppCompatActivity() {
                 .setTargetRotation(preview.targetRotation)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
-            meter.setAnalyzer(meterExecutor, MeterAnalyzer { time, stops ->
+            val front = selector == CameraSelector.DEFAULT_FRONT_CAMERA
+            meter.setAnalyzer(meterExecutor, MeterAnalyzer(front, { meterTarget }) { target, time, stops ->
                 simulationTintHandler.post {
-                    if (generation == cameraGeneration && isResumedForCamera && analysis === meter &&
+                    if (target === meterTarget && generation == cameraGeneration &&
+                        cameraOpen && isResumedForCamera && analysis === meter &&
                         liveMeter.sample(time, stops)) newMeterReading()
                 }
             })
@@ -1034,6 +1144,7 @@ class MainActivity : AppCompatActivity() {
                 provider.bindToLifecycle(this, selector, preview)
             }
         } else provider.bindToLifecycle(this, selector, preview)
+        if (analysis == null) selectMeterTarget(null)
         inspectCameraCapabilities(activeCamera)
         lastCaptureFrame = -1L
         updateCameraStatus("Waiting for camera")
@@ -1052,6 +1163,7 @@ class MainActivity : AppCompatActivity() {
             }
             if (state.error != null || (cameraOpen && state.type != CameraState.Type.OPEN)) {
                 cameraOpen = false
+                spotOverlay.isEnabled = false
                 if (oneShotMetering.restore()) exposureNotice = "재측광 중단 · 이전 설정 유지"
                 initialSelection = null
                 initialMeteringCards = null
@@ -1070,6 +1182,7 @@ class MainActivity : AppCompatActivity() {
                 refreshExposureReadouts()
             } else if (!cameraOpen && state.type == CameraState.Type.OPEN) {
                 cameraOpen = true
+                spotOverlay.isEnabled = analysis != null
                 latestCaptureSummary = buildCameraMetadataSummary()
                 updateCameraStatus(buildCameraStatus())
                 lastCaptureFrame = -1L
@@ -1152,6 +1265,7 @@ class MainActivity : AppCompatActivity() {
         if (!oneShotMetering.begin(cards, canRequestMetering(), exposurePriority)) return
         previousPreview = PreviewSnapshot(options, expected, requestGate.phase, plainAutoPreview, previewShutterLimitReached)
         plainAutoPreview = false
+        clearMeter()
         showExposureStatus("재측광 중…")
         val token = submitExposureRequest(autoExposureOptions(),
             ExpectedExposureRequest(CaptureRequest.CONTROL_AE_MODE_ON, compensation = 0),
@@ -1525,23 +1639,27 @@ class MainActivity : AppCompatActivity() {
         lastAppliedCompensation = if (expected.aeMode == CaptureRequest.CONTROL_AE_MODE_ON)
             result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION) ?: expected.compensation ?: 0
         else 0
+        // A matched image may synchronously submit the next request. Never
+        // confirm that new request with the AE frame that selected it.
+        val requestedAe = requestGate.phase == ExposureRequestGate.Phase.REQUESTED_AE
+        val converged = result.get(CaptureResult.CONTROL_AE_STATE) == CaptureResult.CONTROL_AE_STATE_CONVERGED
         if (analysis != null) {
             result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { timestamp ->
-                if (liveMeter.capture(timestamp, reading)) newMeterReading()
+                if (liveMeter.capture(timestamp, reading, requestedAe && converged)) newMeterReading()
             }
+        }
+        if (requestedAe) {
+            if (analysis == null && meterTarget.spot == null) {
+                oneShotMetering.observe(reading, converged, meteringCandidates(oneShotMetering.priority))
+                    ?.let { applyRequestedCameraState(it) }
+            }
+            refreshExposureReadouts()
+            return
         }
         if (requestGate.phase == ExposureRequestGate.Phase.STARTUP_AE) {
             startupAeProbe.observe(reading, result.get(CaptureResult.CONTROL_AE_STATE)?.let {
                 it == CaptureResult.CONTROL_AE_STATE_CONVERGED
             })?.let { finishInitialAutoExposure(it, converged = true) }
-            refreshExposureReadouts()
-            return
-        }
-        if (requestGate.phase == ExposureRequestGate.Phase.REQUESTED_AE) {
-            val choice = oneShotMetering.observe(reading, result.get(CaptureResult.CONTROL_AE_STATE)?.let {
-                it == CaptureResult.CONTROL_AE_STATE_CONVERGED
-            }, meteringCandidates(oneShotMetering.priority))
-            if (choice != null) applyRequestedCameraState(choice)
             refreshExposureReadouts()
             return
         }

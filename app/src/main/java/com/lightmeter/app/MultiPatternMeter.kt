@@ -2,6 +2,8 @@ package com.lightmeter.app
 
 import java.nio.ByteBuffer
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.log2
 import kotlin.math.pow
 
@@ -35,7 +37,8 @@ internal object MultiPatternMeter {
         left: Int,
         top: Int,
         width: Int,
-        height: Int
+        height: Int,
+        spot: SpotRegion? = null
     ): Double? {
         if (rowStride <= 0 || pixelStride <= 0 || left < 0 || top < 0 ||
             width <= 0 || height <= 0) return null
@@ -47,6 +50,7 @@ internal object MultiPatternMeter {
         if (lastByte >= y.remaining()) return null
 
         val origin = y.position() + top * rowStride + left * pixelStride
+        if (spot != null) return sampleSpot(y, origin, rowStride, pixelStride, width, height, spot)
         val columns = minOf(width, MAX_SAMPLES_PER_AXIS)
         val rows = minOf(height, MAX_SAMPLES_PER_AXIS)
         val offsets = IntArray(columns) { midpoint(it, columns, width) * pixelStride }
@@ -64,6 +68,39 @@ internal object MultiPatternMeter {
             }
         }
         return weightedStops(light, counts)
+    }
+
+    // Sample the spot at full grid density. Test actual pixel centers so no
+    // background from the bounding square leaks into the circular reading.
+    private fun sampleSpot(
+        y: ByteBuffer, origin: Int, rowStride: Int, pixelStride: Int,
+        width: Int, height: Int, spot: SpotRegion
+    ): Double? {
+        val cx = spot.x * width
+        val cy = spot.y * height
+        val rx = spot.rx * width
+        val ry = spot.ry * height
+        val left = floor(cx - rx).toInt().coerceAtLeast(0)
+        val top = floor(cy - ry).toInt().coerceAtLeast(0)
+        val spanX = ceil(cx + rx).toInt().coerceAtMost(width) - left
+        val spanY = ceil(cy + ry).toInt().coerceAtMost(height) - top
+        val columns = minOf(spanX, MAX_SAMPLES_PER_AXIS)
+        val rows = minOf(spanY, MAX_SAMPLES_PER_AXIS)
+        var sum = 0.0
+        var count = 0
+        for (row in 0 until rows) {
+            val py = top + midpoint(row, rows, spanY)
+            val dy = (py + 0.5 - cy) / ry
+            val start = origin + py * rowStride
+            for (column in 0 until columns) {
+                val px = left + midpoint(column, columns, spanX)
+                val dx = (px + 0.5 - cx) / rx
+                if (dx * dx + dy * dy > 1.0) continue
+                sum += relativeLight[y.get(start + px * pixelStride).toInt() and 0xff]
+                count++
+            }
+        }
+        return if (count == 0) null else log2((sum / count).coerceAtLeast(1.0 / 64.0))
     }
 
     private fun midpoint(index: Int, count: Int, span: Int): Int {

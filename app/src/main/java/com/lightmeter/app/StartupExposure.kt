@@ -1,7 +1,6 @@
 package com.lightmeter.app
 
 import kotlin.math.abs
-import kotlin.math.ln
 import kotlin.math.roundToInt
 
 internal data class ExposureReading(val aperture: Double, val seconds: Double, val iso: Int) {
@@ -85,9 +84,14 @@ internal class OneShotMetering {
     }
 
     fun observe(reading: ExposureReading?, converged: Boolean?, candidates: List<Double>): ExposureSelection? {
-        if (stage != Stage.MEASURING || reading == null || converged != true) return null
+        if (reading == null || converged != true) return null
+        return observeScene(reading.settingE(), candidates)
+    }
+
+    fun observeScene(scene: Double, candidates: List<Double>): ExposureSelection? {
+        if (stage != Stage.MEASURING || !scene.isFinite()) return null
         val settings = cards ?: return null
-        return StartupExposure.choose(priority, reading, settings, candidates).also {
+        return StartupExposure.chooseScene(priority, scene, settings, candidates).also {
             selection = it
             stage = Stage.APPLYING
         }
@@ -126,44 +130,36 @@ internal object StartupExposure {
     }
 
     fun chooseAperture(reading: ExposureReading, filmIso: Int, seconds: Double,
-                       candidates: List<Double>): ExposureSelection {
-        require(filmIso > 0 && seconds.isFinite() && seconds > 0)
-        require(reading.aperture.isFinite() && reading.aperture > 0 &&
-            reading.seconds.isFinite() && reading.seconds > 0 && reading.iso > 0)
-        require(candidates.isNotEmpty() && candidates.all { it.isFinite() && it > 0 })
-        fun log2(value: Double) = ln(value) / ln(2.0)
-        val target = log2(reading.aperture) + 0.5 * (log2(seconds) - log2(reading.seconds) +
-            log2(filmIso.toDouble()) - log2(reading.iso.toDouble()))
-        val index = candidates.indices.minByOrNull { abs(2 * (log2(candidates[it]) - target)) }!!
-        // A larger aperture number darkens the image: range signs differ from shutter time.
-        val range = when {
-            target < log2(candidates.min()) - 1e-6 -> PresetExposureRange.TOO_DARK
-            target > log2(candidates.max()) + 1e-6 -> PresetExposureRange.TOO_BRIGHT
-            else -> PresetExposureRange.WITHIN
-        }
-        return ExposureSelection(index, range, ExposurePriority.SHUTTER)
-    }
+                       candidates: List<Double>): ExposureSelection =
+        chooseScene(ExposurePriority.SHUTTER, reading.settingE(),
+            MeteringCards(reading.aperture, seconds, filmIso), candidates)
 
     fun chooseShutter(
         reading: ExposureReading,
         filmIso: Int,
         aperture: Double,
         candidates: List<Double>
-    ): ExposureSelection {
-        require(filmIso > 0 && aperture.isFinite() && aperture > 0)
-        require(reading.aperture.isFinite() && reading.aperture > 0 &&
-            reading.seconds.isFinite() && reading.seconds > 0 && reading.iso > 0)
+    ): ExposureSelection = chooseScene(ExposurePriority.APERTURE, reading.settingE(),
+        MeteringCards(aperture, reading.seconds, filmIso), candidates)
+
+    fun chooseScene(priority: ExposurePriority, scene: Double, cards: MeteringCards,
+                    candidates: List<Double>): ExposureSelection {
+        require(scene.isFinite() && cards.filmIso > 0)
         require(candidates.isNotEmpty() && candidates.all { it.isFinite() && it > 0 })
-        fun log2(value: Double) = ln(value) / ln(2.0)
-        val target = log2(reading.seconds) + 2 * (log2(aperture) - log2(reading.aperture)) +
-            log2(reading.iso.toDouble()) - log2(filmIso.toDouble())
-        val index = candidates.indices.minByOrNull { abs(log2(candidates[it]) - target) }!!
+        val settings = candidates.map { value ->
+            when (priority) {
+                ExposurePriority.APERTURE -> settingE(cards.aperture, value, cards.filmIso)
+                ExposurePriority.SHUTTER -> settingE(value, cards.seconds, cards.filmIso)
+            }
+        }
+        require(settings.all { it.isFinite() })
+        val index = settings.indices.minBy { abs(settings[it] - scene) }
         val range = when {
-            target < log2(candidates.min()) - 1e-6 -> PresetExposureRange.TOO_BRIGHT
-            target > log2(candidates.max()) + 1e-6 -> PresetExposureRange.TOO_DARK
+            scene > settings.max() + 1e-6 -> PresetExposureRange.TOO_BRIGHT
+            scene < settings.min() - 1e-6 -> PresetExposureRange.TOO_DARK
             else -> PresetExposureRange.WITHIN
         }
-        return ExposureSelection(index, range)
+        return ExposureSelection(index, range, priority)
     }
 
     // An off-grid film speed is a temporary stop until the user moves the ISO dial.

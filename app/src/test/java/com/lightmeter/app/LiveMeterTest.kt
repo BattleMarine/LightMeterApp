@@ -8,6 +8,47 @@ class LiveMeterTest {
     private val exposure = ExposureReading(4.0, 1.0 / 125.0, 100)
     private val cards = MeteringCards(4.0, 1.0 / 125.0, 100)
 
+    @Test fun onlyFreshConvergedPairCanDriveAutoInEitherArrivalOrder() {
+        meter.capture(10, exposure, autoCandidate = true)
+        meter.reset() // Touch selection changed while the frame was being analyzed.
+        assertFalse(meter.sample(10, -1.0))
+        assertNull(meter.autoScene)
+        meter.capture(11, exposure)
+        assertTrue(meter.sample(11, 0.0))
+        assertNull(meter.autoScene)
+        meter.sample(12, 0.5)
+        assertTrue(meter.capture(12, exposure, autoCandidate = true))
+        assertEquals(exposure.settingE() + 0.5, meter.autoScene!!, 1e-9)
+        assertEquals(meter.scene, meter.autoScene)
+        meter.capture(13, exposure, autoCandidate = true)
+        assertTrue(meter.sample(13, -1.0))
+        assertEquals(exposure.settingE() - 1.0, meter.autoScene!!, 1e-9)
+        meter.reset()
+        assertNull(meter.autoScene)
+    }
+
+    @Test fun selectedAreaDrivesOnlyTheFreeAxisAfterApplication() {
+        val transaction = OneShotMetering()
+        val film = cards.copy(filmIso = 400)
+        val reference = settingE(film.aperture, film.seconds, film.filmIso)
+        for (priority in ExposurePriority.entries) {
+            assertTrue(transaction.begin(film, true, priority))
+            val candidates = if (priority == ExposurePriority.APERTURE)
+                listOf(0.032, 0.008, 0.002) else listOf(2.0, 4.0, 8.0)
+            assertNull(transaction.observeScene(Double.NaN, candidates))
+            val selected = transaction.observeScene(reference - 2, candidates)
+            assertEquals(ExposureSelection(0, PresetExposureRange.WITHIN, priority), selected)
+            assertEquals(film, transaction.cards)
+            assertNull(transaction.observeScene(reference + 2, candidates))
+            assertEquals(selected, transaction.applied())
+            assertTrue(transaction.begin(film, true, priority))
+            assertEquals(2, transaction.observeScene(reference + 2, candidates)?.index)
+            transaction.restore()
+            assertNull(transaction.applied())
+            assertTrue(transaction.restored())
+        }
+    }
+
     @Test fun postRawBoostChangesProcessedImageButNotFilm() {
         val raw = ExposureReading.from(4.0, 8_000_000L, 100)!!
         val processed = ExposureReading.from(4.0, 8_000_000L, 100, 200)!!

@@ -7,6 +7,10 @@
     <string name="step_description">스톱 간격</string>
     <string name="meter_no_reading">노출 차이, 측광값 없음</string>
     <string name="meter_diagnostic">다분할 측광 %1$s EV</string>
+    <string name="spot_diagnostic">스팟 측광 %1$s EV</string>
+    <string name="spot_action">라이브뷰 스팟 측광</string>
+    <string name="multi_label" translatable="false">MULTI</string>
+    <string name="multi_action">다분할 측광으로 복귀</string>
     <string name="preview_diagnostic">프리뷰 보정 %1$s</string>
     <string name="scene_metric">측광 추정\n%1$s</string>
     <string name="sensor_metric">센서 E\n%1$s</string>
@@ -17,6 +21,10 @@
     <string name="preview_color_description">흑백 프리뷰</string>
     <string name="auto_meter_description">현재 우선순위와 필름 ISO로 한 번 재측광</string>
     <string name="settings_title">설정</string>
+    <string name="spot_size_title">스팟 측광 영역</string>
+    <string name="spot_size_small">Small (1%)</string>
+    <string name="spot_size_medium">Medium (2.5%)</string>
+    <string name="spot_size_large">Large (5%)</string>
     <string name="show_developer_info">개발 정보 표시</string>
     <string name="settings_close">닫기</string>
     <string name="auto_meter_label" translatable="false">AUTO</string>

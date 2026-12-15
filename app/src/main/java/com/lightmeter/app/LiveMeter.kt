@@ -25,44 +25,51 @@ internal fun compensationIndex(
  * All methods run on the UI thread. No images are retained.
  */
 internal class LiveMeter {
-    private val captures = linkedMapOf<Long, Double>()
+    private data class Capture(val setting: Double, val autoCandidate: Boolean)
+    private val captures = linkedMapOf<Long, Capture>()
     private val samples = linkedMapOf<Long, Double>()
     private var lastTimestamp = 0L
     var scene: Double? = null
+        private set
+    var autoScene: Double? = null
         private set
 
     fun reset() {
         captures.clear()
         samples.clear()
         scene = null
+        autoScene = null
         lastTimestamp = 0L
     }
 
-    fun capture(timestamp: Long, exposure: ExposureReading): Boolean =
-        receive(timestamp, exposure.settingE(), captures, samples)
+    fun capture(timestamp: Long, exposure: ExposureReading, autoCandidate: Boolean = false): Boolean {
+        val setting = exposure.settingE()
+        if (timestamp <= lastTimestamp || !setting.isFinite()) return false
+        captures[timestamp] = Capture(setting, autoCandidate)
+        if (captures.size > 48) captures.remove(captures.keys.first())
+        return receive(timestamp)
+    }
 
-    fun sample(timestamp: Long, stops: Double): Boolean =
-        receive(timestamp, stops, samples, captures)
+    fun sample(timestamp: Long, stops: Double): Boolean {
+        if (timestamp <= lastTimestamp || !stops.isFinite()) return false
+        samples[timestamp] = stops
+        if (samples.size > 48) samples.remove(samples.keys.first())
+        return receive(timestamp)
+    }
 
     fun offset(cards: MeteringCards): Double? =
         scene?.minus(settingE(cards.aperture, cards.seconds, cards.filmIso))
 
-    private fun receive(
-        timestamp: Long, value: Double,
-        pending: MutableMap<Long, Double>, other: MutableMap<Long, Double>
-    ): Boolean {
-        if (timestamp <= lastTimestamp || !value.isFinite()) return false
-        val paired = other.remove(timestamp)
-        if (paired == null) {
-            pending[timestamp] = value
-            if (pending.size > 48) pending.remove(pending.keys.first())
-            return false
-        }
+    private fun receive(timestamp: Long): Boolean {
+        val capture = captures[timestamp] ?: return false
+        val stops = samples.remove(timestamp) ?: return false
+        captures.remove(timestamp)
         // Positive offsets mean more light than the meter reference. Filter the
         // scene estimate, never the user's dial movement.
-        val measured = paired + value
+        val measured = capture.setting + stops
+        autoScene = measured.takeIf { capture.autoCandidate }
         val prior = scene
-        scene = if (prior == null || abs(measured - prior) >= 1.0 ||
+        scene = if (capture.autoCandidate || prior == null || abs(measured - prior) >= 1.0 ||
             timestamp - lastTimestamp > 1_000_000_000L) measured
         else prior + 0.4 * (measured - prior)
         lastTimestamp = timestamp
