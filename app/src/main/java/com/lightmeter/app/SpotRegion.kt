@@ -39,6 +39,3 @@ internal data class SpotRegion private constructor(
         }
     }
 }
-
-// Identity separates queued samples even across MULTI -> SPOT -> MULTI.
-internal class MeterTarget(val spot: SpotRegion? = null)

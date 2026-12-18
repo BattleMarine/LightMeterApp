@@ -284,6 +284,9 @@ class MainActivity : AppCompatActivity() {
         }.getOrDefault(false)
         restoreFilmSettings(savedInstanceState)
         setContentView(createContentView())
+        spotOverlay.frameGuide = FrameGuide.restore(savedInstanceState?.getString("frame_guide") ?: runCatching {
+            previewPreferences.getString("frame_guide", null)
+        }.getOrNull())
         spotOverlay.spotSize = SpotSize.restore(savedInstanceState?.getString("spot_size") ?: runCatching {
             previewPreferences.getString("spot_size", null)
         }.getOrNull())
@@ -325,6 +328,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("frame_guide", spotOverlay.frameGuide.name)
         outState.putString("spot_size", spotOverlay.spotSize.name)
         meterTarget.spot?.let { outState.putDoubleArray("spot_center", doubleArrayOf(it.x, it.y)) }
         outState.putBoolean("black_and_white", isBlackAndWhitePreview)
@@ -470,6 +474,9 @@ class MainActivity : AppCompatActivity() {
         val options = LinearLayout(builder.context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(16), dp(24), 0)
+            addView(label(getString(R.string.frame_guide_title), 14f, "#484D4A", bold = true))
+            addView(frameGuideOptions(context))
+            addView(space(12))
             addView(label(getString(R.string.spot_size_title), 14f, "#484D4A", bold = true))
             addView(spotSizeOptions(context))
             addView(View(context).apply { setBackgroundColor(getColor(R.color.surface)) },
@@ -499,6 +506,29 @@ class MainActivity : AppCompatActivity() {
                 dialog.show()
             }
     }
+
+    private fun frameGuideOptions(context: Context) =
+        androidx.appcompat.widget.AppCompatSpinner(context, android.widget.Spinner.MODE_DROPDOWN).apply {
+            val guides = FrameGuide.entries
+            contentDescription = getString(R.string.frame_guide_title)
+            minimumHeight = dp(48)
+            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_item, guides.map { it.label }).apply {
+                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+            dropDownWidth = ViewGroup.LayoutParams.MATCH_PARENT
+            setSelection(guides.indexOf(spotOverlay.frameGuide))
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: android.widget.AdapterView<*>, view: View?, position: Int, id: Long) {
+                    val guide = guides[position]
+                    ViewCompat.setStateDescription(this@apply, guide.label)
+                    if (guide == spotOverlay.frameGuide) return
+                    spotOverlay.frameGuide = guide
+                    previewPreferences.edit { putString("frame_guide", guide.name) }
+                }
+
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>) = Unit
+            }
+        }
 
     private fun spotSizeOptions(context: Context) = RadioGroup(context).apply {
         orientation = RadioGroup.VERTICAL
@@ -554,6 +584,7 @@ class MainActivity : AppCompatActivity() {
             spotOverlay = SpotOverlay(context).apply {
                 isEnabled = false
                 onSpot = ::selectMeterTarget
+                onGuideChanged = { selectMeterTarget(meterTarget.spot) }
                 developerOverlay = liveOverlay().apply {
                     visibility = if (showDeveloperInfo) View.VISIBLE else View.GONE
                 }
@@ -561,7 +592,7 @@ class MainActivity : AppCompatActivity() {
             }
             previewFrame.addView(spotOverlay)
 
-            // Only diagnostics reserve space for the footer, never the camera crop.
+            // The guide always leaves this much room; changing a message must not move it.
             val footer = LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 isBaselineAligned = false
@@ -569,7 +600,15 @@ class MainActivity : AppCompatActivity() {
                     background = roundedSurface(color("#ED111518"))
                     gravity = Gravity.CENTER
                     includeFontPadding = false
-                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    // TextView uses one shared limit for maxLines and maxHeight. Bound in pixels
+                    // so wrapped notices cannot push MULTI up into the frame on large fonts.
+                    maxHeight = spotOverlay.footerContentHeight
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        breakStrategy = android.graphics.text.LineBreaker.BREAK_STRATEGY_BALANCED
+                    }
+                    setAutoSizeTextTypeUniformWithConfiguration(dp(10), max(dp(10) + 1, sp(13)),
+                        1, TypedValue.COMPLEX_UNIT_PX)
                     accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
                     visibility = View.GONE
                 }
@@ -577,14 +616,14 @@ class MainActivity : AppCompatActivity() {
                     addView(exposureStatusText, FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
                     ).apply {
-                        setMargins(dp(6), dp(4), dp(6), dp(if (shortScreen) 4 else 12))
+                        setMargins(dp(6), spotOverlay.footerMargin, dp(6), spotOverlay.footerMargin)
                     })
                 }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                 multiButton = multiMeterButton()
-                addView(multiButton, LinearLayout.LayoutParams(dp(78), dp(48)).apply {
-                    marginEnd = dp(8)
-                    topMargin = dp(8)
-                    bottomMargin = dp(8)
+                addView(multiButton, LinearLayout.LayoutParams(dp(78), spotOverlay.footerContentHeight).apply {
+                    marginEnd = spotOverlay.footerMargin
+                    topMargin = spotOverlay.footerMargin
+                    bottomMargin = spotOverlay.footerMargin
                 })
                 addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
                     val params = developerOverlay.layoutParams as FrameLayout.LayoutParams
@@ -1000,8 +1039,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun selectMeterTarget(spot: SpotRegion?) {
-        if (meterTarget.spot == spot) return
-        meterTarget = MeterTarget(spot)
+        val next = MeterTarget(spot, spotOverlay.guideBounds)
+        if (meterTarget.spot == next.spot && meterTarget.frame == next.frame) return
+        meterTarget = next
         spotOverlay.spot = spot
         multiButton.visibility = if (spot == null) View.GONE else View.VISIBLE
         clearMeter()
@@ -1009,6 +1049,8 @@ class MainActivity : AppCompatActivity() {
         if (oneShotMetering.stage == OneShotMetering.Stage.MEASURING ||
             oneShotMetering.stage == OneShotMetering.Stage.APPLYING) {
             restoreOneShotPreview("측광 영역 변경 · 이전 설정 유지")
+        } else if (analysis == null && previewConfirmed && !oneShotMetering.busy) {
+            showPreviewStatus()
         }
     }
 
@@ -1244,7 +1286,17 @@ class MainActivity : AppCompatActivity() {
         updateAutoMeterButton()
     }
 
+    private fun showPreviewStatus() {
+        showExposureStatus(exposureNotice ?: when {
+            analysis == null && meterTarget.frame != null -> getString(R.string.frame_meter_unavailable)
+            analysis == null -> "다분할 측광을 지원하지 않는 프리뷰"
+            !supportsManualSensor -> "자동 프리뷰 · 수동 제어 미지원"
+            else -> null
+        })
+    }
+
     private fun canRequestMetering(): Boolean = isResumedForCamera && hasCameraPermission() &&
+        (analysis != null || meterTarget.frame == null) &&
         cameraOpen && activeCamera != null && previewConfirmed && !startupPending && !oneShotMetering.busy &&
         (requestGate.phase == ExposureRequestGate.Phase.MANUAL ||
             requestGate.phase == ExposureRequestGate.Phase.AUTO_PREVIEW)
@@ -1649,7 +1701,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (requestedAe) {
-            if (analysis == null && meterTarget.spot == null) {
+            if (analysis == null && meterTarget.spot == null && meterTarget.frame == null) {
                 oneShotMetering.observe(reading, converged, meteringCandidates(oneShotMetering.priority))
                     ?.let { applyRequestedCameraState(it) }
             }
@@ -1677,11 +1729,7 @@ class MainActivity : AppCompatActivity() {
         if (!previewConfirmed) {
             previewConfirmed = true
             clearExposureTimeout()
-            showExposureStatus(exposureNotice ?: when {
-                analysis == null -> "다분할 측광을 지원하지 않는 프리뷰"
-                !supportsManualSensor -> "자동 프리뷰 · 수동 제어 미지원"
-                else -> null
-            })
+            showPreviewStatus()
         }
         if (!plainAutoPreview) {
             tintReady = true

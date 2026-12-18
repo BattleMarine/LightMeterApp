@@ -21,10 +21,10 @@ internal class MeterAnalyzer(
             lastSample = timestamp
             val plane = image.planes.firstOrNull() ?: return
             val crop = image.cropRect
-            val stops = MultiPatternMeter.sample(
+            val stops = target.sample(
                 plane.buffer, plane.rowStride, plane.pixelStride,
                 crop.left, crop.top, crop.width(), crop.height(),
-                target.spot?.inCrop(image.imageInfo.rotationDegrees, mirrored)
+                image.imageInfo.rotationDegrees, mirrored
             ) ?: return
             onSample(target, timestamp, stops)
         } finally {

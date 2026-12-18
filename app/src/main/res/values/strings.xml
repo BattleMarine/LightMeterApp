@@ -21,6 +21,8 @@
     <string name="preview_color_description">흑백 프리뷰</string>
     <string name="auto_meter_description">현재 우선순위와 필름 ISO로 한 번 재측광</string>
     <string name="settings_title">설정</string>
+    <string name="frame_guide_title">프레임 가이드</string>
+    <string name="frame_meter_unavailable">프레임 측광 미지원 · AUTO 사용 불가</string>
     <string name="spot_size_title">스팟 측광 영역</string>
     <string name="spot_size_small">Small (1%)</string>
     <string name="spot_size_medium">Medium (2.5%)</string>

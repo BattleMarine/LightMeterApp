@@ -7,6 +7,25 @@ import kotlin.math.floor
 import kotlin.math.log2
 import kotlin.math.pow
 
+// Keep each selection distinct by identity to reject queued samples from older targets.
+internal class MeterTarget(val spot: SpotRegion? = null, guide: GuideBounds? = null) {
+    val frame = guide.takeIf { spot == null }
+
+    fun sample(
+        y: ByteBuffer, rowStride: Int, pixelStride: Int,
+        left: Int, top: Int, width: Int, height: Int, rotation: Int, mirrored: Boolean
+    ): Double? {
+        val inset = frame?.inCrop(width, height, rotation)
+        val dx = inset?.left ?: 0
+        val dy = inset?.top ?: 0
+        return MultiPatternMeter.sample(
+            y, rowStride, pixelStride, left + dx, top + dy,
+            width - dx - (inset?.right ?: 0), height - dy - (inset?.bottom ?: 0),
+            spot?.inCrop(rotation, mirrored)
+        )
+    }
+}
+
 internal object MultiPatternMeter {
     private const val GRID = 5
     private const val MAX_SAMPLES_PER_AXIS = GRID * 9
