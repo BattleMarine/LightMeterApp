@@ -409,11 +409,44 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun createContentView(): View {
-        return LinearLayout(this).apply {
+        val header = appHeader()
+        val liveView = liveViewPanel()
+        val cards = controlCardsRow()
+        val beforeCards = space(0)
+        val afterCards = space(0)
+        val beforeButtons = space(0)
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isMotionEventSplittingEnabled = false
+            setPadding(dp(12), 0, dp(12), 0)
+            addView(beforeCards)
+            addView(cards, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0))
+            addView(afterCards)
+            addView(space(1).apply { setBackgroundColor(color("#C5C7C2")) })
+            addView(beforeButtons)
+            addView(controlFooter(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(PanelLayout.BUTTON_HEIGHT)))
+        }
+        return object : LinearLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val density = resources.displayMetrics.density
+                val sizes = PanelLayout.fit(
+                    (MeasureSpec.getSize(heightMeasureSpec) / density).roundToInt(),
+                    (paddingTop / density).roundToInt(), (paddingBottom / density).roundToInt()
+                )
+                header.layoutParams.height = dp(sizes.header)
+                analogMeter.layoutParams.height = dp(sizes.meter)
+                cards.layoutParams.height = dp(sizes.card)
+                beforeCards.layoutParams.height = dp(sizes.cardGap)
+                afterCards.layoutParams.height = dp(sizes.cardGap)
+                beforeButtons.layoutParams.height = dp(sizes.buttonGap)
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             isMotionEventSplittingEnabled = false
             setBackgroundColor(getColor(R.color.background))
-            val bottomPad = dp(if (shortScreen) 8 else if (compactScreen) 12 else 20)
+            val bottomPad = dp((resources.configuration.screenHeightDp / 40).coerceIn(8, 20))
             setPadding(0, 0, 0, bottomPad)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -425,14 +458,13 @@ class MainActivity : AppCompatActivity() {
                     max(bottomPad, max(safe.bottom, gestures.bottom)))
                 insets
             }
-            addView(appHeader())
-            addView(liveViewPanel())
-            addView(controlPanel())
+            addView(header)
+            addView(liveView)
+            addView(panel)
         }
     }
 
     private val shortScreen get() = resources.configuration.screenHeightDp <= 545
-    private val compactScreen get() = resources.configuration.screenHeightDp <= 690
     private val narrowScreen get() = resources.configuration.screenWidthDp < 360
 
     private fun appHeader(): View {
@@ -440,8 +472,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(if (narrowScreen) 10 else 14), 0, dp(8), 0)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(if (shortScreen) 48 else 54))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0)
             addView(TextView(context).apply {
                 text = getString(R.string.app_name)
                 setTextColor(getColor(R.color.text_primary))
@@ -638,8 +669,7 @@ class MainActivity : AppCompatActivity() {
 
             addView(previewFrame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             analogMeter = AnalogMeterView(context)
-            addView(analogMeter, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(if (shortScreen) 59 else 67)))
+            addView(analogMeter, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0))
         }
     }
 
@@ -701,22 +731,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 addView(developerInfoSection)
             })
-        }
-    }
-
-    private fun controlPanel(): View {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            isMotionEventSplittingEnabled = false
-            setPadding(dp(12), 0, dp(12), 0)
-            val gap = if (shortScreen) 8 else if (compactScreen) 12 else 18
-            val cardHeight = if (shortScreen) 114 else if (compactScreen) 130 else 148
-            addView(space(gap))
-            addView(controlCardsRow(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(cardHeight)))
-            addView(space(gap))
-            addView(space(1).apply { setBackgroundColor(color("#C5C7C2")) })
-            addView(space(if (shortScreen) 7 else 14))
-            addView(controlFooter(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)))
         }
     }
 
